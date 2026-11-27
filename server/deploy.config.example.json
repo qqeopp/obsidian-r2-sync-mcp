@@ -1,0 +1,13 @@
+{
+	"accountId": "your-cloudflare-account-id",
+	"workerName": "obsidian-cloud-sync",
+	"customDomain": "",
+	"zone": "",
+	"bucketName": "obsidian-vault",
+	"d1DatabaseId": "",
+	"d1DatabaseName": "obsidian-vault-db",
+	"kvNamespaceId": "",
+	"mcpResourceUrl": "",
+	"vaultTimezone": "Asia/Shanghai",
+	"r2QuotaGb": 10
+}

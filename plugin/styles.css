@@ -1,0 +1,331 @@
+.cloud-sync-status {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	cursor: pointer;
+}
+
+.cloud-sync-status-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	line-height: 1;
+}
+
+.cloud-sync-status-icon svg {
+	width: 14px;
+	height: 14px;
+}
+
+.cloud-sync-status-icon.is-spinning svg,
+.cloud-sync-spinning svg {
+	animation: cloud-sync-spin 1s linear infinite;
+}
+
+@keyframes cloud-sync-spin {
+	from {
+		transform: rotate(0deg);
+	}
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+.cloud-sync-status-card {
+	background: var(--background-secondary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 8px;
+	padding: 12px 14px;
+	margin-bottom: 16px;
+}
+
+.cloud-sync-card-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	margin-bottom: 8px;
+}
+
+.cloud-sync-badge {
+	display: inline-block;
+	font-size: 12px;
+	padding: 2px 8px;
+	border-radius: 999px;
+	background: var(--background-modifier-hover);
+	color: var(--text-muted);
+}
+
+.cloud-sync-badge.is-syncing {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+
+.cloud-sync-badge.is-success {
+	color: var(--color-green, #22c55e);
+}
+
+.cloud-sync-badge.is-partial_error,
+.cloud-sync-badge.is-error {
+	color: var(--text-error);
+}
+
+.cloud-sync-badge.is-paused {
+	color: var(--color-orange, #f59e0b);
+}
+
+.cloud-sync-progress-track {
+	width: 100%;
+	height: 6px;
+	border-radius: 999px;
+	background: var(--background-modifier-border);
+	overflow: hidden;
+	margin: 6px 0;
+}
+
+.cloud-sync-progress-bar {
+	height: 100%;
+	background: var(--interactive-accent);
+	transition: width 0.15s ease;
+}
+
+.cloud-sync-progress-text {
+	font-size: 12px;
+	color: var(--text-muted);
+	margin-bottom: 8px;
+	word-break: break-all;
+}
+
+.cloud-sync-meta-grid {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px 16px;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.cloud-sync-stats-line {
+	font-size: 12px;
+	color: var(--text-normal);
+	margin-top: 6px;
+}
+
+.cloud-sync-error-box {
+	margin-top: 8px;
+	padding: 8px 10px;
+	border-radius: 6px;
+	border: 1px solid var(--text-error);
+	color: var(--text-error);
+	font-size: 12px;
+	word-break: break-word;
+}
+
+.cloud-sync-url-error {
+	margin-top: 4px;
+	font-size: 12px;
+	color: var(--text-error);
+}
+
+.cloud-sync-url-error.is-hidden {
+	display: none;
+}
+
+.cloud-sync-token-hint {
+	margin-top: 4px;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.cloud-sync-token-hint.is-warn {
+	color: var(--color-orange, #f59e0b);
+}
+
+.cloud-sync-token-hint.is-medium {
+	color: var(--text-accent, var(--interactive-accent));
+}
+
+.cloud-sync-token-hint.is-good {
+	color: var(--color-green, #22c55e);
+}
+
+.cloud-sync-confirm-guard {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-top: 12px;
+	font-size: 13px;
+	color: var(--text-normal);
+	cursor: pointer;
+}
+
+.cloud-sync-log-box {
+	margin-top: 10px;
+	padding: 8px 10px;
+	border-radius: 6px;
+	background: var(--background-primary);
+	border: 1px solid var(--background-modifier-border);
+	max-height: 240px;
+	overflow-y: auto;
+	font-family: var(--font-monospace);
+	font-size: 11px;
+	line-height: 1.5;
+}
+
+.cloud-sync-log-box.is-compact {
+	max-height: 130px;
+}
+
+.cloud-sync-log-row.is-error {
+	color: var(--text-error);
+}
+
+.cloud-sync-log-row.is-warn {
+	color: var(--color-orange, #f59e0b);
+}
+
+.cloud-sync-log-empty {
+	color: var(--text-muted);
+}
+
+.cloud-sync-modal-summary {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	font-size: 13px;
+	margin-bottom: 12px;
+}
+
+.cloud-sync-settings-actions {
+	display: flex;
+	gap: 8px;
+	margin-top: 12px;
+	flex-wrap: wrap;
+}
+
+.cloud-sync-settings-actions .setting-item {
+	width: 100%;
+	border-top: none;
+	padding-top: 0;
+}
+
+.cloud-sync-settings-actions .setting-item-control {
+	flex-wrap: wrap;
+	justify-content: flex-start;
+	gap: 8px;
+}
+
+.cloud-sync-rt-pill {
+	display: inline-flex;
+	align-items: center;
+	width: fit-content;
+	padding: 2px 8px;
+	border-radius: 999px;
+	font-size: 12px;
+	font-weight: 500;
+}
+
+.cloud-sync-rt-pill.is-connected {
+	background: rgba(var(--color-green-rgb, 34, 197, 94), 0.14);
+	color: var(--color-green, #22c55e);
+}
+
+.cloud-sync-rt-pill.is-connecting {
+	background: rgba(var(--color-blue-rgb, 59, 130, 246), 0.14);
+	color: var(--interactive-accent);
+}
+
+.cloud-sync-rt-pill.is-disconnected {
+	background: var(--background-modifier-hover);
+	color: var(--text-muted);
+}
+
+.cloud-sync-rev-list {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	max-height: 260px;
+	overflow-y: auto;
+	margin: 10px 0 14px;
+}
+
+.cloud-sync-rev-item {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 12px;
+	padding: 8px 10px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	background: var(--background-secondary);
+}
+
+.cloud-sync-rev-info {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+}
+
+.cloud-sync-rev-title {
+	font-size: 13px;
+	font-weight: 600;
+}
+
+.cloud-sync-rev-meta {
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.cloud-sync-rev-actions {
+	display: flex;
+	gap: 6px;
+	flex-shrink: 0;
+}
+
+.cloud-sync-rev-preview {
+	max-height: 240px;
+	overflow: auto;
+	padding: 10px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	background: var(--background-primary-alt);
+	font-family: var(--font-monospace);
+	font-size: 12px;
+	white-space: pre-wrap;
+	word-break: break-word;
+	user-select: text;
+}
+
+.cloud-sync-quota-box {
+	margin-top: 8px;
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+}
+
+.cloud-sync-quota-text {
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.cloud-sync-quota-track {
+	height: 6px;
+	width: 100%;
+	border-radius: 999px;
+	background: var(--background-modifier-border);
+	overflow: hidden;
+}
+
+.cloud-sync-quota-bar {
+	height: 100%;
+	border-radius: 999px;
+	background: var(--interactive-accent);
+	transition: width 0.25s ease;
+}
+
+.cloud-sync-quota-bar.is-warning {
+	background: var(--color-orange, #f59e0b);
+}
+
+.cloud-sync-quota-bar.is-danger {
+	background: var(--color-red, #ef4444);
+}

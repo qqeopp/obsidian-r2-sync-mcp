@@ -1,0 +1,40 @@
+{
+	"name": "server",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "cf dev",
+		"build": "cf build",
+		"setup": "node scripts/setup.mjs --skip-deploy",
+		"setup:secrets": "node scripts/setup.mjs --secrets-only",
+		"deploy": "cf deploy --secrets-file .dev.vars",
+		"deploy:init": "node scripts/setup.mjs",
+		"check": "cf workers types && vp check",
+		"format": "vp fmt",
+		"test": "vp test",
+		"typecheck": "cf workers types && vp check --no-fmt --no-lint"
+	},
+	"dependencies": {
+		"@cloudflare/workers-oauth-provider": "^1.2.4",
+		"@modelcontextprotocol/server": "^2.4.0",
+		"agents": "^0.33.0",
+		"hono": "^4.13.19",
+		"zod": "^4.6.7"
+	},
+	"devDependencies": {
+		"@cloudflare/vite-plugin": "^2.0.0-rc.0",
+		"@cloudflare/vitest-plugin": "^1.8.3",
+		"cf": "^1.0.0-rc.2",
+		"typescript": "^7.0.2",
+		"vite": "npm:@voidzero-dev/vite-plus-core@1.4.0",
+		"vite-plus": "1.4.0",
+		"vitest": "5.0.5"
+	},
+	"overrides": {
+		"vite": "npm:@voidzero-dev/vite-plus-core@1.4.0",
+		"vitest": "5.0.5"
+	},
+	"engines": {
+		"node": "^22.23.0 || ^24.22.0 || ^26.12.0"
+	}
+}

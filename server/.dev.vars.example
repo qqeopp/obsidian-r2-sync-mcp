@@ -1,0 +1,4 @@
+# Copy this file to .dev.vars for local development (`cf dev`)
+# Generate strong random strings before deploying to production!
+SYNC_TOKEN=dev-sync-token-change-me
+ADMIN_PASSWORD=dev-admin-password-change-me

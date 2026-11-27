@@ -1,0 +1,9 @@
+{
+  "id": "cloudflare-r2-sync",
+  "name": "Cloudflare R2 Sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Delta-cursor sync with Cloudflare Workers, R2, D1, and Cloud Remote MCP.",
+  "author": "Cloudflare R2 Sync Contributors",
+  "isDesktopOnly": false
+}

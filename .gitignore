@@ -1,0 +1,29 @@
+# Secrets & local deployment config
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+deploy.config.json
+server/deploy.config.json
+.env
+.env.*
+!.env.example
+data.json
+**/data.json
+
+# Tooling, dependencies & build artifacts
+**/.wrangler/
+**/.cloudflare/
+**/node_modules/
+**/dist/
+coverage/
+**/coverage/
+.vitest/
+**/.vitest/
+*.tsbuildinfo
+*.log
+.DS_Store
+Thumbs.db
+
+# Built plugin bundle & sourcemaps
+plugin/main.js
+*.js.map
