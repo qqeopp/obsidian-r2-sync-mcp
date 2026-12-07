@@ -601,7 +601,12 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 							maxMatchesPerFile,
 							limit,
 						});
-						const filtered = matches.filter((m) => !isMcpProtectedPath(m.path));
+						const filtered = matches
+							.filter((m) => !isMcpProtectedPath(m.path))
+							.map((m) => ({
+								...m,
+								updatedAt: new Date(m.updatedAt).toISOString(),
+							}));
 						return mcpJson(filtered);
 					} catch (err) {
 						return formatError(err);
@@ -922,7 +927,9 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 							.int()
 							.min(1)
 							.optional()
-							.describe("1-based end page (default startPage+9, max 30 pages)"),
+							.describe(
+								"1-based inclusive end page (default: end of document; output is automatically bounded by maxChars with nextPage)",
+							),
 						query: z.string().min(1).optional().describe("Keyword to search across all pages"),
 						maxChars: z
 							.number()
@@ -930,7 +937,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 							.min(1000)
 							.max(60000)
 							.optional()
-							.describe("Max output chars (default 20000)"),
+							.describe("Max output chars (default 20000, max 60000)"),
 					}),
 				},
 				async ({ path, startPage, endPage, query, maxChars }) => {
@@ -1140,17 +1147,61 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 			server.registerTool(
 				"patch_note",
 				{
-					description: "Replace an exact substring inside a note without rewriting the whole file.",
+					description:
+						"Replace one or more exact substrings inside a note atomically without rewriting the whole file. Pass either (oldText + newText) or an ordered edits array.",
 					inputSchema: z.object({
 						path: z.string().min(1),
-						oldText: z.string().min(1).describe("Exact substring to match"),
-						newText: z.string(),
+						oldText: z
+							.string()
+							.min(1)
+							.optional()
+							.describe("Exact substring to match (single-edit mode)"),
+						newText: z.string().optional().describe("Replacement text (single-edit mode)"),
+						edits: z
+							.array(
+								z.object({
+									oldText: z.string().min(1).describe("Exact substring to match"),
+									newText: z.string(),
+									replaceAll: z
+										.boolean()
+										.optional()
+										.describe("Replace all matches for this edit (default false)"),
+								}),
+							)
+							.min(1)
+							.max(50)
+							.optional()
+							.describe("Ordered list of atomic edits applied sequentially in one write"),
 						expectedVersion: z.number().int().min(1).optional(),
-						replaceAll: z.boolean().optional().describe("Replace all matches (default false)"),
+						replaceAll: z
+							.boolean()
+							.optional()
+							.describe(
+								"Replace all matches (default false; also used as fallback for edits without replaceAll)",
+							),
 					}),
 				},
-				async ({ path, oldText, newText, expectedVersion, replaceAll }) => {
+				async ({ path, oldText, newText, edits, expectedVersion, replaceAll }) => {
 					try {
+						const hasSingle = oldText !== undefined || newText !== undefined;
+						const hasBatch = edits !== undefined;
+						if (hasSingle && hasBatch) {
+							return mcpText(
+								"Provide either (oldText + newText) or edits, not both in the same patch_note call.",
+								true,
+							);
+						}
+						if (!hasBatch && (oldText === undefined || newText === undefined)) {
+							return mcpText(
+								"Provide either both oldText and newText, or a non-empty edits array.",
+								true,
+							);
+						}
+
+						const editList = hasBatch
+							? edits
+							: [{ oldText: oldText!, newText: newText!, replaceAll }];
+
 						const safePath = await assertWritableWithQuota(path);
 						const { meta, content } = await vault.readNoteText(safePath);
 						if (expectedVersion !== undefined && meta.version !== expectedVersion) {
@@ -1160,20 +1211,28 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 							);
 						}
 
-						const occurrences = content.split(oldText).length - 1;
-						if (occurrences === 0) {
-							return mcpText(`oldText not found in ${safePath}`, true);
-						}
-						if (!replaceAll && occurrences > 1) {
-							return mcpText(
-								`oldText matched ${occurrences} times in ${safePath}; provide more surrounding context or set replaceAll=true`,
-								true,
-							);
+						let updated = content;
+						let totalReplacements = 0;
+						for (let i = 0; i < editList.length; i++) {
+							const edit = editList[i];
+							const useReplaceAll = edit.replaceAll ?? replaceAll ?? false;
+							const occurrences = updated.split(edit.oldText).length - 1;
+							const prefix = hasBatch ? `edits[${i}] ` : "";
+							if (occurrences === 0) {
+								return mcpText(`${prefix}oldText not found in ${safePath}`, true);
+							}
+							if (!useReplaceAll && occurrences > 1) {
+								return mcpText(
+									`${prefix}oldText matched ${occurrences} times in ${safePath}; provide more surrounding context or set replaceAll=true`,
+									true,
+								);
+							}
+							updated = useReplaceAll
+								? updated.split(edit.oldText).join(edit.newText)
+								: updated.replace(edit.oldText, () => edit.newText);
+							totalReplacements += useReplaceAll ? occurrences : 1;
 						}
 
-						const updated = replaceAll
-							? content.split(oldText).join(newText)
-							: content.replace(oldText, newText);
 						const res = await vault.putFile({
 							path: safePath,
 							data: updated,
@@ -1183,7 +1242,8 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 						return mcpText(
 							JSON.stringify({
 								patched: !res.unchanged,
-								replacements: replaceAll ? occurrences : 1,
+								editsApplied: editList.length,
+								replacements: totalReplacements,
 								path: res.meta.path,
 								version: res.meta.version,
 								seq: res.meta.seq,

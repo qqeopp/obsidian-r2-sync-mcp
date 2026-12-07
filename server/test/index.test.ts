@@ -2226,4 +2226,154 @@ describe("Obsidian Cloud Sync + Remote MCP", () => {
 		expect(throttledReg.status).toBe(429);
 		expect(Number(throttledReg.headers.get("retry-after"))).toBeGreaterThan(0);
 	});
+
+	it("supports atomic multi-edit patch_note, maxChars-bounded read_pdf beyond 30 pages, and ISO updatedAt in search_notes", async () => {
+		const token = await obtainOAuthAccessToken();
+
+		// 1. Atomic multi-edit patch_note (sequential edits, single version bump, LaTeX $$ safe, atomic rollback on failure)
+		const createRes = await callMcp(token, {
+			id: 901,
+			method: "tools/call",
+			params: {
+				name: "create_note",
+				arguments: {
+					path: "Notes/Cardio.md",
+					content: "Intro v1\n\n## 1. Basics\nBody A\n\n## 2. Summary\nDone\n",
+				},
+			},
+		});
+		const created = JSON.parse(createRes.result.content[0].text);
+		expect(created.version).toBe(1);
+
+		// Failure on edit[1] must leave document untouched (version stays 1)
+		const failedBatch = await callMcp(token, {
+			id: 902,
+			method: "tools/call",
+			params: {
+				name: "patch_note",
+				arguments: {
+					path: "Notes/Cardio.md",
+					expectedVersion: 1,
+					edits: [
+						{ oldText: "Intro v1", newText: "Intro v2" },
+						{ oldText: "NON_EXISTENT_ANCHOR", newText: "Should fail" },
+					],
+				},
+			},
+		});
+		expect(failedBatch.result.isError).toBe(true);
+		expect(failedBatch.result.content[0].text).toContain("edits[1]");
+
+		const readAfterFail = await callMcp(token, {
+			id: 903,
+			method: "tools/call",
+			params: { name: "read_note", arguments: { path: "Notes/Cardio.md" } },
+		});
+		const afterFailJson = JSON.parse(readAfterFail.result.content[0].text);
+		expect(afterFailJson.version).toBe(1);
+		expect(afterFailJson.content).toContain("Intro v1");
+
+		// Successful multi-edit applies all 3 replacements atomically in one version bump
+		const okBatch = await callMcp(token, {
+			id: 904,
+			method: "tools/call",
+			params: {
+				name: "patch_note",
+				arguments: {
+					path: "Notes/Cardio.md",
+					expectedVersion: 1,
+					edits: [
+						{ oldText: "Intro v1", newText: "Intro v2 (formula $$E=mc^2$$)" },
+						{ oldText: "## 2. Summary", newText: "## 2. Valves\nNew section\n\n## 3. Summary" },
+						{ oldText: "Done", newText: "Completed" },
+					],
+				},
+			},
+		});
+		expect(okBatch.result.isError).toBeUndefined();
+		const okBatchJson = JSON.parse(okBatch.result.content[0].text);
+		expect(okBatchJson).toMatchObject({
+			patched: true,
+			editsApplied: 3,
+			replacements: 3,
+			version: 2,
+		});
+
+		const readAfterOk = await callMcp(token, {
+			id: 905,
+			method: "tools/call",
+			params: { name: "read_note", arguments: { path: "Notes/Cardio.md" } },
+		});
+		const afterOkJson = JSON.parse(readAfterOk.result.content[0].text);
+		expect(afterOkJson.version).toBe(2);
+		expect(afterOkJson.content).toContain("Intro v2 (formula $$E=mc^2$$)");
+		expect(afterOkJson.content).toContain("## 2. Valves\nNew section\n\n## 3. Summary");
+		expect(afterOkJson.content).toContain("Completed");
+
+		// 2. search_notes returns ISO-8601 updatedAt consistent with list_notes and read_note
+		const searchRes = await callMcp(token, {
+			id: 906,
+			method: "tools/call",
+			params: { name: "search_notes", arguments: { query: "Valves" } },
+		});
+		const searchHits = JSON.parse(searchRes.result.content[0].text) as Array<{
+			path: string;
+			updatedAt: unknown;
+		}>;
+		expect(searchHits).toHaveLength(1);
+		expect(searchHits[0].path).toBe("Notes/Cardio.md");
+		expect(typeof searchHits[0].updatedAt).toBe("string");
+		expect(searchHits[0].updatedAt).toBe(afterOkJson.updatedAt);
+
+		// 3. read_pdf can read >30 lightweight PPT pages in a single call and bounds by maxChars with nextPage
+		const pdfBytes = new TextEncoder().encode("%PDF-1.4\n% 105-slide deck\n");
+		const putSlidePdf = await SELF.fetch(
+			"https://example.com/sync/file?path=Slides/cardio-105.pdf&baseVersion=0",
+			{
+				method: "PUT",
+				headers: { ...SYNC_HEADERS, "Content-Type": "application/pdf" },
+				body: pdfBytes,
+			},
+		);
+		expect(putSlidePdf.status).toBe(200);
+		const slidePdfMeta = ((await putSlidePdf.json()) as { file: { sha256: string } }).file;
+		const longSlideMd = Array.from(
+			{ length: 105 },
+			(_, idx) => `### Page ${idx + 1}\nSlide ${idx + 1}: Heart valve point ${idx + 1}.`,
+		).join("\n\n");
+		await env.VAULT_BUCKET.put(`_cache/pdf-md/${slidePdfMeta.sha256}.md`, longSlideMd);
+
+		const readAllSlides = await callMcp(token, {
+			id: 907,
+			method: "tools/call",
+			params: {
+				name: "read_pdf",
+				arguments: { path: "Slides/cardio-105.pdf" },
+			},
+		});
+		expect(readAllSlides.result.isError).toBeUndefined();
+		const allSlidesJson = JSON.parse(readAllSlides.result.content[0].text);
+		expect(allSlidesJson.totalPages).toBe(105);
+		expect(allSlidesJson.startPage).toBe(1);
+		expect(allSlidesJson.includedEndPage).toBe(105);
+		expect(allSlidesJson.truncated).toBe(false);
+		expect(allSlidesJson.nextPage).toBeNull();
+		expect(allSlidesJson.content).toContain("--- Page 105 ---");
+
+		const readCappedSlides = await callMcp(token, {
+			id: 908,
+			method: "tools/call",
+			params: {
+				name: "read_pdf",
+				arguments: { path: "Slides/cardio-105.pdf", startPage: 1, maxChars: 1500 },
+			},
+		});
+		expect(readCappedSlides.result.isError).toBeUndefined();
+		const cappedSlidesJson = JSON.parse(readCappedSlides.result.content[0].text);
+		expect(cappedSlidesJson.totalPages).toBe(105);
+		expect(cappedSlidesJson.truncated).toBe(true);
+		expect(cappedSlidesJson.includedEndPage).toBeGreaterThan(10);
+		expect(cappedSlidesJson.includedEndPage).toBeLessThan(105);
+		expect(cappedSlidesJson.nextPage).toBe(cappedSlidesJson.includedEndPage + 1);
+	});
 });

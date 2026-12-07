@@ -60,12 +60,8 @@ export function slicePdfPages(
 	const totalPages = doc.pages.length;
 	const rawStart = options?.startPage ?? 1;
 	const startPage = totalPages === 0 ? 1 : Math.max(1, Math.min(rawStart, totalPages));
-	const defaultEnd = startPage + 9;
-	const requestedEnd = options?.endPage ?? defaultEnd;
-	const clampedEnd = Math.min(
-		totalPages,
-		Math.max(startPage, Math.min(requestedEnd, startPage + 29)),
-	);
+	const requestedEnd = options?.endPage ?? totalPages;
+	const clampedEnd = Math.min(totalPages, Math.max(startPage, requestedEnd));
 	const maxChars = Math.max(1000, Math.min(options?.maxChars ?? 20000, 60000));
 
 	if (totalPages === 0) {
