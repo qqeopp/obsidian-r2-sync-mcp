@@ -54,6 +54,84 @@ export const DEFAULT_SETTINGS: CloudSyncSettings = {
 	ignoredPathsText: ".obsidian/\n.trash/",
 };
 
+/**
+ * Build a clean CloudSyncSettings object from untrusted persisted data using an
+ * explicit key whitelist so obsolete keys (e.g. legacy syncCoreConfig) are dropped
+ * and boolean/numeric fields are strictly validated.
+ */
+export function sanitizeLoadedSettings(
+	rawSettings: unknown,
+	fallbackDeviceId: () => string = generateDeviceId,
+): CloudSyncSettings {
+	const rec =
+		rawSettings && typeof rawSettings === "object"
+			? (rawSettings as Record<string, unknown>)
+			: {};
+	const rawLang = rec.language;
+	const language: PluginLanguage =
+		rawLang === "en" || rawLang === "zh" || rawLang === "auto" ? rawLang : DEFAULT_SETTINGS.language;
+	const rawDevice = typeof rec.deviceId === "string" ? rec.deviceId : "";
+	const sanitizedDevice = sanitizeDeviceId(rawDevice, "");
+	const toNumericString = (v: unknown, fallback: number): string =>
+		typeof v === "number" || typeof v === "string" ? String(v) : String(fallback);
+	const parsedQuotaGb =
+		parseBoundedNumber(
+			toNumericString(rec.quotaGb, DEFAULT_SETTINGS.quotaGb),
+			DEFAULT_SETTINGS.quotaGb,
+			0,
+			10000,
+			2,
+		) ?? DEFAULT_SETTINGS.quotaGb;
+
+	return {
+		language,
+		serverUrl: typeof rec.serverUrl === "string" ? rec.serverUrl.trim() : DEFAULT_SETTINGS.serverUrl,
+		syncToken: typeof rec.syncToken === "string" ? rec.syncToken.trim() : DEFAULT_SETTINGS.syncToken,
+		deviceId: sanitizedDevice || fallbackDeviceId(),
+		syncOnStartup:
+			typeof rec.syncOnStartup === "boolean" ? rec.syncOnStartup : DEFAULT_SETTINGS.syncOnStartup,
+		autoSyncPaused:
+			typeof rec.autoSyncPaused === "boolean" ? rec.autoSyncPaused : DEFAULT_SETTINGS.autoSyncPaused,
+		realtimeSyncEnabled:
+			typeof rec.realtimeSyncEnabled === "boolean"
+				? rec.realtimeSyncEnabled
+				: DEFAULT_SETTINGS.realtimeSyncEnabled,
+		syncOnEditDebounceSeconds:
+			parseBoundedInt(
+				toNumericString(rec.syncOnEditDebounceSeconds, DEFAULT_SETTINGS.syncOnEditDebounceSeconds),
+				DEFAULT_SETTINGS.syncOnEditDebounceSeconds,
+				0,
+				60,
+			) ?? DEFAULT_SETTINGS.syncOnEditDebounceSeconds,
+		autoSyncIntervalMinutes:
+			parseBoundedInt(
+				toNumericString(rec.autoSyncIntervalMinutes, DEFAULT_SETTINGS.autoSyncIntervalMinutes),
+				DEFAULT_SETTINGS.autoSyncIntervalMinutes,
+				0,
+				120,
+			) ?? DEFAULT_SETTINGS.autoSyncIntervalMinutes,
+		maxFileSizeMB:
+			parseBoundedInt(
+				toNumericString(rec.maxFileSizeMB, DEFAULT_SETTINGS.maxFileSizeMB),
+				DEFAULT_SETTINGS.maxFileSizeMB,
+				0,
+				500,
+			) ?? DEFAULT_SETTINGS.maxFileSizeMB,
+		quotaGb: parsedQuotaGb > 0 && parsedQuotaGb < 0.1 ? 0.1 : parsedQuotaGb,
+		quotaStopPercent:
+			parseBoundedInt(
+				toNumericString(rec.quotaStopPercent, DEFAULT_SETTINGS.quotaStopPercent),
+				DEFAULT_SETTINGS.quotaStopPercent,
+				0,
+				100,
+			) ?? DEFAULT_SETTINGS.quotaStopPercent,
+		ignoredPathsText:
+			typeof rec.ignoredPathsText === "string"
+				? rec.ignoredPathsText
+				: DEFAULT_SETTINGS.ignoredPathsText,
+	};
+}
+
 export class CloudSyncSettingTab extends PluginSettingTab {
 	private unsubscribe: (() => void) | null = null;
 	private statusCardEl: HTMLElement | null = null;
@@ -114,7 +192,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 					"HTTPS URL of your deployed Cloudflare Worker, e.g. https://your-sync-worker.example.com (HTTP allowed only for localhost / 127.0.0.1 / [::1]).",
 				),
 			)
-			.addText((text) =>
+			.addText((text) => {
 				text
 					.setPlaceholder("https://your-sync-worker.example.com")
 					.setValue(this.plugin.settings.serverUrl)
@@ -122,9 +200,12 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 						this.plugin.settings.serverUrl = value.trim();
 						this.updateUrlHint();
 						await this.plugin.savePluginData();
-						this.plugin.refreshRealtimeConnection();
-					}),
-			);
+						this.plugin.scheduleRealtimeConnectionRefresh();
+					});
+				text.inputEl.addEventListener("blur", () => {
+					this.plugin.refreshRealtimeConnection();
+				});
+			});
 		this.urlHintEl = urlSetting.descEl.createDiv({ cls: "cloud-sync-url-error" });
 		this.updateUrlHint();
 
@@ -147,8 +228,11 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.syncToken = value.trim();
 						await this.plugin.savePluginData();
-						this.plugin.refreshRealtimeConnection();
+						this.plugin.scheduleRealtimeConnectionRefresh();
 					});
+				text.inputEl.addEventListener("blur", () => {
+					this.plugin.refreshRealtimeConnection();
+				});
 			})
 			.addButton((btn) => {
 				btn.setButtonText(tr("显示", "Show")).onClick(() => {
@@ -173,10 +257,11 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.deviceId = sanitizeDeviceId(value);
 						await this.plugin.savePluginData();
-						this.plugin.refreshRealtimeConnection();
+						this.plugin.scheduleRealtimeConnectionRefresh();
 					});
 				text.inputEl.addEventListener("blur", () => {
 					text.setValue(this.plugin.settings.deviceId);
+					this.plugin.refreshRealtimeConnection();
 				});
 			});
 

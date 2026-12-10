@@ -32,12 +32,20 @@ const REVISION_COALESCE_WINDOW_MS = 10 * 60 * 1000;
 const REVISION_SIGNIFICANT_DELTA_BYTES = 4096;
 const REVISION_SIGNIFICANT_DELTA_RATIO = 0.3;
 const MAX_INDEX_TEXT_BYTES = 512 * 1024;
+const MAX_SEARCH_SINGLE_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_SEARCH_QUERY_PAGE_ROWS = 20;
+const MAX_SEARCH_SCAN_BYTES = 10 * 1024 * 1024;
+const MAX_REVISION_PRUNE_CHUNK = 50;
+const MULTIPART_STALE_MS = 24 * 60 * 60 * 1000;
+const MULTIPART_GC_INTERVAL_MS = 10 * 60 * 1000;
 const SEARCH_INDEX_CATCHUP_BATCH = 35;
 const DEFAULT_R2_QUOTA_GB = 10;
 const MIN_R2_QUOTA_GB = 0.1;
 const MAX_R2_QUOTA_GB = 10000;
 const BYTES_PER_GB = 1000 * 1000 * 1000;
 const R2_USAGE_CACHE_TTL_MS = 60_000;
+const R2_USAGE_CACHE_MAX_ENTRIES = 16;
+const R2_METRICS_TIMEOUT_MS = 5_000;
 
 export function resolveR2QuotaBytes(rawQuotaGb?: string | number): number {
 	const parsed =
@@ -73,6 +81,60 @@ const r2UsageCache = new Map<string, { expiresAt: number; report: R2UsageReport 
 const AGENTS_CACHE_TTL_MS = 60_000;
 const MAX_MATCH_LINE_CHARS = 400;
 const agentsMdCache = new WeakMap<D1Database, { expiresAt: number; content: string | null }>();
+const lastMultipartGcAt = new WeakMap<D1Database, number>();
+
+function cleanOptionalPrefix(prefix?: string): string {
+	const trimmed = prefix ? prefix.trim().replace(/^[/\\]+|[/\\]+$/g, "") : "";
+	return trimmed ? normalizeVaultPath(trimmed) : "";
+}
+
+function setR2UsageCache(cacheKey: string, expiresAt: number, report: R2UsageReport): void {
+	if (!r2UsageCache.has(cacheKey) && r2UsageCache.size >= R2_USAGE_CACHE_MAX_ENTRIES) {
+		const oldestKey = r2UsageCache.keys().next().value;
+		if (oldestKey !== undefined) {
+			r2UsageCache.delete(oldestKey);
+		}
+	}
+	r2UsageCache.set(cacheKey, { expiresAt, report });
+}
+
+function adjustR2UsageCache(delta: {
+	filesBytes?: number;
+	revisionsBytes?: number;
+	objectCount?: number;
+}): void {
+	const filesDelta = delta.filesBytes ?? 0;
+	const revisionsDelta = delta.revisionsBytes ?? 0;
+	const objectDelta = delta.objectCount ?? 0;
+	if (filesDelta === 0 && revisionsDelta === 0 && objectDelta === 0) return;
+
+	const now = Date.now();
+	for (const [key, entry] of r2UsageCache.entries()) {
+		if (entry.expiresAt <= now) {
+			r2UsageCache.delete(key);
+			continue;
+		}
+		const prev = entry.report;
+		const usedBytes = Math.max(0, prev.usedBytes + filesDelta + revisionsDelta);
+		const publishedBytes = Math.max(0, prev.publishedBytes + filesDelta + revisionsDelta);
+		const filesBytes = Math.max(0, prev.filesBytes + filesDelta);
+		const revisionsBytes = Math.max(0, prev.revisionsBytes + revisionsDelta);
+		const objectCount = Math.max(0, prev.objectCount + objectDelta);
+		const usedPercent =
+			prev.freeQuotaBytes > 0
+				? Math.round((usedBytes / prev.freeQuotaBytes) * 10_000) / 100
+				: prev.usedPercent;
+		entry.report = {
+			...prev,
+			usedBytes,
+			publishedBytes,
+			filesBytes,
+			revisionsBytes,
+			objectCount,
+			usedPercent,
+		};
+	}
+}
 
 export interface SearchLineMatch {
 	line: number;
@@ -282,7 +344,9 @@ export class VaultService {
 					path TEXT PRIMARY KEY,
 					version INTEGER NOT NULL,
 					updated_at INTEGER NOT NULL,
-					content TEXT NOT NULL
+					content TEXT NOT NULL,
+					path_lower TEXT,
+					content_lower TEXT
 				)`,
 			),
 			this.db.prepare(
@@ -302,18 +366,31 @@ export class VaultService {
 				`CREATE INDEX IF NOT EXISTS idx_multipart_uploads_created ON multipart_uploads (created_at)`,
 			),
 		]);
-		const cols = await this.db.prepare(`PRAGMA table_info(files)`).all<{ name: string }>();
-		const hasR2Key = (cols.results ?? []).some((col) => col.name === "r2_key");
-		if (!hasR2Key) {
+		const [fileCols, indexCols] = await this.db.batch([
+			this.db.prepare(`PRAGMA table_info(files)`),
+			this.db.prepare(`PRAGMA table_info(note_search_index)`),
+		]);
+		const addColumnIfMissing = async (
+			existingCols: Array<{ name: string }>,
+			table: string,
+			colName: string,
+			colDef: string,
+		) => {
+			if (existingCols.some((c) => c.name === colName)) return;
 			try {
-				await this.db.prepare(`ALTER TABLE files ADD COLUMN r2_key TEXT`).run();
+				await this.db.prepare(`ALTER TABLE ${table} ADD COLUMN ${colName} ${colDef}`).run();
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
 				if (!/duplicate column name/i.test(msg)) {
 					throw err;
 				}
 			}
-		}
+		};
+		const fileColRows = (fileCols.results as Array<{ name: string }> | undefined) ?? [];
+		const indexColRows = (indexCols.results as Array<{ name: string }> | undefined) ?? [];
+		await addColumnIfMissing(fileColRows, "files", "r2_key", "TEXT");
+		await addColumnIfMissing(indexColRows, "note_search_index", "path_lower", "TEXT");
+		await addColumnIfMissing(indexColRows, "note_search_index", "content_lower", "TEXT");
 		initializedDbs.add(this.db);
 	}
 
@@ -325,14 +402,16 @@ export class VaultService {
 	): Promise<void> {
 		await this.db
 			.prepare(
-				`INSERT INTO note_search_index (path, version, updated_at, content)
-				 VALUES (?, ?, ?, ?)
+				`INSERT INTO note_search_index (path, version, updated_at, content, path_lower, content_lower)
+				 VALUES (?, ?, ?, ?, ?, ?)
 				 ON CONFLICT(path) DO UPDATE SET
 				   version = excluded.version,
 				   updated_at = excluded.updated_at,
-				   content = excluded.content`,
+				   content = excluded.content,
+				   path_lower = excluded.path_lower,
+				   content_lower = excluded.content_lower`,
 			)
-			.bind(path, version, updatedAt, content)
+			.bind(path, version, updatedAt, content, path.toLowerCase(), content.toLowerCase())
 			.run();
 	}
 
@@ -370,7 +449,7 @@ export class VaultService {
 				   AND lower(f.path) NOT LIKE '.obsidian/%'
 				   AND lower(f.path) NOT LIKE '.trash/%'
 				   AND lower(f.path) NOT LIKE '\\_versions/%' ESCAPE '\\'
-				   AND (i.path IS NULL OR i.version != f.version)
+				   AND (i.path IS NULL OR i.version != f.version OR i.path_lower IS NULL OR i.content_lower IS NULL)
 				 ORDER BY f.updated_at DESC
 				 LIMIT ?`,
 			)
@@ -393,25 +472,38 @@ export class VaultService {
 			const fetched = await Promise.all(
 				slice.map(async (row) => {
 					const obj = await this.bucket.get(resolveFileR2Key(row));
-					if (!obj) return null;
+					if (!obj) {
+						console.warn(
+							`Search index catch-up: R2 object missing for ${row.path} v${row.version}; recording empty sentinel`,
+						);
+						return { row, content: "" };
+					}
 					const content = await obj.text();
 					return { row, content };
 				}),
 			);
 			const stmts: D1PreparedStatement[] = [];
 			for (const item of fetched) {
-				if (!item) continue;
 				stmts.push(
 					this.db
 						.prepare(
-							`INSERT INTO note_search_index (path, version, updated_at, content)
-							 VALUES (?, ?, ?, ?)
+							`INSERT INTO note_search_index (path, version, updated_at, content, path_lower, content_lower)
+							 VALUES (?, ?, ?, ?, ?, ?)
 							 ON CONFLICT(path) DO UPDATE SET
 							   version = excluded.version,
 							   updated_at = excluded.updated_at,
-							   content = excluded.content`,
+							   content = excluded.content,
+							   path_lower = excluded.path_lower,
+							   content_lower = excluded.content_lower`,
 						)
-						.bind(item.row.path, item.row.version, item.row.updated_at, item.content),
+						.bind(
+							item.row.path,
+							item.row.version,
+							item.row.updated_at,
+							item.content,
+							item.row.path.toLowerCase(),
+							item.content.toLowerCase(),
+						),
 				);
 			}
 			if (stmts.length > 0) {
@@ -442,20 +534,66 @@ export class VaultService {
 	): Promise<{ latestSeq: number; hasMore: boolean; changes: FileRecord[] }> {
 		await this.ensureSchema();
 		const safeLimit = Math.max(1, Math.min(limit, 1000));
-		const [latestSeq, rows] = await Promise.all([
-			this.getLatestSeq(),
+		const [seqRes, rows] = await this.db.batch([
+			this.db.prepare(`SELECT value FROM sync_meta WHERE key = 'last_seq'`),
 			this.db
 				.prepare(`SELECT * FROM files WHERE seq > ? ORDER BY seq ASC LIMIT ?`)
-				.bind(sinceSeq, safeLimit + 1)
-				.all<FileRecord>(),
+				.bind(sinceSeq, safeLimit + 1),
 		]);
-		const items = rows.results ?? [];
+		const latestSeq = (seqRes.results?.[0] as { value: number } | undefined)?.value ?? 0;
+		const items = (rows.results as FileRecord[] | undefined) ?? [];
 		const hasMore = items.length > safeLimit;
 		return {
 			latestSeq,
 			hasMore,
 			changes: hasMore ? items.slice(0, safeLimit) : items,
 		};
+	}
+
+	async listFilesSnapshot(options?: {
+		prefix?: string;
+		includeDeleted?: boolean;
+		limit?: number;
+		cursor?: string;
+	}): Promise<{
+		latestSeq: number;
+		files: FileRecord[];
+		hasMore: boolean;
+		nextCursor: string | null;
+	}> {
+		await this.ensureSchema();
+		const safeLimit = Math.max(1, Math.min(options?.limit ?? 5000, 5000));
+		const conditions: string[] = [];
+		const bindings: Array<string | number> = [];
+
+		if (!(options?.includeDeleted ?? false)) {
+			conditions.push(`deleted = 0`);
+		}
+		if (options?.prefix) {
+			const normalizedPrefix = cleanOptionalPrefix(options.prefix);
+			if (normalizedPrefix) {
+				const prefixLike = `${normalizedPrefix.replace(/[%_\\]/g, "\\$&")}/%`;
+				conditions.push(`(path = ? OR path LIKE ? ESCAPE '\\')`);
+				bindings.push(normalizedPrefix, prefixLike);
+			}
+		}
+		if (options?.cursor) {
+			conditions.push(`path > ?`);
+			bindings.push(options.cursor);
+		}
+
+		const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+		const sql = `SELECT * FROM files ${whereClause} ORDER BY path ASC LIMIT ?`;
+		const [seqRes, rows] = await this.db.batch([
+			this.db.prepare(`SELECT value FROM sync_meta WHERE key = 'last_seq'`),
+			this.db.prepare(sql).bind(...bindings, safeLimit + 1),
+		]);
+		const latestSeq = (seqRes.results?.[0] as { value: number } | undefined)?.value ?? 0;
+		const items = (rows.results as FileRecord[] | undefined) ?? [];
+		const hasMore = items.length > safeLimit;
+		const files = hasMore ? items.slice(0, safeLimit) : items;
+		const nextCursor = hasMore && files.length > 0 ? files[files.length - 1].path : null;
+		return { latestSeq, files, hasMore, nextCursor };
 	}
 
 	async listFiles(options?: {
@@ -538,6 +676,13 @@ export class VaultService {
 			throw new NotFoundError(`Object missing in R2 for: ${path}`);
 		}
 		return { meta, object };
+	}
+
+	async readFileRangeByMeta(
+		meta: FileRecord,
+		range: { offset: number; length: number },
+	): Promise<R2ObjectBody | null> {
+		return this.bucket.get(resolveFileR2Key(meta), { range });
 	}
 
 	async readFileRange(
@@ -665,7 +810,12 @@ export class VaultService {
 			throw new ConflictError(`Concurrent modification detected for ${input.path}`, latest);
 		}
 
-		r2UsageCache.clear();
+		const oldActiveBytes = input.existing && input.existing.deleted === 0 ? input.existing.size : 0;
+		const objectDelta = input.existing && input.existing.deleted === 0 ? 0 : 1;
+		adjustR2UsageCache({
+			filesBytes: input.size - oldActiveBytes,
+			objectCount: objectDelta,
+		});
 		return latest;
 	}
 
@@ -692,10 +842,10 @@ export class VaultService {
 	private async pruneOldRevisions(path: string): Promise<void> {
 		const res = await this.db
 			.prepare(
-				`SELECT id, r2_key, sha256, created_at FROM revisions WHERE path = ? ORDER BY version DESC, id DESC`,
+				`SELECT id, r2_key, sha256, size, created_at FROM revisions WHERE path = ? ORDER BY version DESC, id DESC`,
 			)
 			.bind(path)
-			.all<{ id: number; r2_key: string; sha256: string; created_at: number }>();
+			.all<{ id: number; r2_key: string; sha256: string; size: number; created_at: number }>();
 		const rows = res.results ?? [];
 		if (rows.length <= MIN_KEEP_REVISIONS_PER_PATH) return;
 
@@ -707,15 +857,34 @@ export class VaultService {
 		);
 		if (stale.length === 0) return;
 
-		await this.bucket.delete(stale.map((r) => r.r2_key));
-		const placeholders = stale.map(() => "?").join(", ");
-		await this.db
-			.prepare(`DELETE FROM revisions WHERE id IN (${placeholders})`)
-			.bind(...stale.map((r) => r.id))
-			.run();
-		if (!isTextNotePath(path)) {
-			const uniqueShas = [...new Set(stale.map((r) => r.sha256.toLowerCase()))];
-			await Promise.all(uniqueShas.map((sha) => this.cleanupOrphanDerivedCaches(path, sha)));
+		const prunedShas = new Set<string>();
+		let prunedBytes = 0;
+		let prunedCount = 0;
+
+		// Delete D1 rows in <=50-row chunks BEFORE R2 objects so D1's 100-variable limit
+		// is never exceeded and a transient D1 failure never leaves metadata pointing at deleted blobs.
+		for (let i = 0; i < stale.length; i += MAX_REVISION_PRUNE_CHUNK) {
+			const chunk = stale.slice(i, i + MAX_REVISION_PRUNE_CHUNK);
+			const placeholders = chunk.map(() => "?").join(", ");
+			await this.db
+				.prepare(`DELETE FROM revisions WHERE id IN (${placeholders})`)
+				.bind(...chunk.map((r) => r.id))
+				.run();
+			await this.bucket.delete(chunk.map((r) => r.r2_key)).catch((err) => {
+				console.warn("Pruned revision R2 blob cleanup skipped:", err);
+			});
+			for (const r of chunk) {
+				prunedBytes += r.size;
+				prunedCount++;
+				prunedShas.add(r.sha256.toLowerCase());
+			}
+		}
+
+		if (prunedCount > 0) {
+			adjustR2UsageCache({ revisionsBytes: -prunedBytes, objectCount: -prunedCount });
+		}
+		if (!isTextNotePath(path) && prunedShas.size > 0) {
+			await Promise.all([...prunedShas].map((sha) => this.cleanupOrphanDerivedCaches(path, sha)));
 		}
 	}
 
@@ -802,6 +971,8 @@ export class VaultService {
 			)
 			.run();
 
+		adjustR2UsageCache({ revisionsBytes: existing.size, objectCount: 1 });
+
 		if (!options?.deferPrune) {
 			await this.pruneOldRevisions(existing.path).catch((err) => {
 				console.warn("Revision prune skipped:", err);
@@ -863,6 +1034,9 @@ export class VaultService {
 				? await this.archivePreviousObject(existing, "overwrite", input.updatedBy, {
 						nextSize: size,
 						deferPrune: true,
+					}).catch((err) => {
+						console.warn("Previous revision archive skipped after write:", err);
+						return false;
 					})
 				: false;
 
@@ -902,6 +1076,38 @@ export class VaultService {
 		return { meta: record, unchanged: false };
 	}
 
+	async cleanupStaleMultipartUploads(
+		maxAgeMs = MULTIPART_STALE_MS,
+		batchLimit = 20,
+	): Promise<number> {
+		await this.ensureSchema();
+		const cutoff = Date.now() - Math.max(0, maxAgeMs);
+		const safeLimit = Math.max(1, Math.min(batchLimit, 50));
+		const res = await this.db
+			.prepare(
+				`SELECT upload_id, r2_key FROM multipart_uploads WHERE created_at < ? ORDER BY created_at ASC LIMIT ?`,
+			)
+			.bind(cutoff, safeLimit)
+			.all<{ upload_id: string; r2_key: string }>();
+		const rows = res.results ?? [];
+		if (rows.length === 0) return 0;
+
+		await Promise.all(
+			rows.map((row) =>
+				this.bucket
+					.resumeMultipartUpload(row.r2_key, row.upload_id)
+					.abort()
+					.catch(() => {}),
+			),
+		);
+		const placeholders = rows.map(() => "?").join(", ");
+		await this.db
+			.prepare(`DELETE FROM multipart_uploads WHERE upload_id IN (${placeholders})`)
+			.bind(...rows.map((r) => r.upload_id))
+			.run();
+		return rows.length;
+	}
+
 	async startMultipartUpload(input: {
 		path: string;
 		contentType?: string;
@@ -912,6 +1118,14 @@ export class VaultService {
 		{ unchanged: true; meta: FileRecord } | { unchanged: false; uploadId: string; partSize: number }
 	> {
 		await this.ensureSchema();
+		const now = Date.now();
+		const prevGc = lastMultipartGcAt.get(this.db) ?? 0;
+		if (now - prevGc >= MULTIPART_GC_INTERVAL_MS) {
+			lastMultipartGcAt.set(this.db, now);
+			await this.cleanupStaleMultipartUploads().catch((err) => {
+				console.warn("Stale multipart upload cleanup skipped:", err);
+			});
+		}
 		const path = normalizeVaultPath(input.path);
 
 		if (input.size !== undefined) {
@@ -1109,6 +1323,10 @@ export class VaultService {
 					})
 				: false;
 
+		if (isAgentsInstructionPath(record.path)) {
+			agentsMdCache.delete(this.db);
+		}
+
 		const sideEffects: Promise<unknown>[] = [
 			this.notifyHub({
 				seq: record.seq,
@@ -1154,7 +1372,10 @@ export class VaultService {
 				.catch(() => {});
 			return;
 		}
-		await this.bucket.resumeMultipartUpload(r2VaultKey(path), input.uploadId).abort();
+		await this.bucket
+			.resumeMultipartUpload(r2VaultKey(path), input.uploadId)
+			.abort()
+			.catch(() => {});
 	}
 
 	async getCachedPdfMarkdown(sha256: string): Promise<string | null> {
@@ -1230,9 +1451,12 @@ export class VaultService {
 			throw new ConflictError(`Concurrent modification deleting ${path}`, latest);
 		}
 
-		r2UsageCache.clear();
+		adjustR2UsageCache({ filesBytes: -existing.size, objectCount: -1 });
 		const archived = await this.archivePreviousObject(existing, "delete", input.updatedBy, {
 			deferPrune: true,
+		}).catch((err) => {
+			console.warn("Previous revision archive skipped after delete:", err);
+			return false;
 		});
 
 		const updated = latest;
@@ -1352,8 +1576,8 @@ export class VaultService {
 
 		const srcIndexed = shouldIndexText(toPath, srcMeta.size)
 			? await this.db
-					.prepare(`SELECT content FROM note_search_index WHERE path = ?`)
-					.bind(fromPath)
+					.prepare(`SELECT content FROM note_search_index WHERE path = ? AND version = ?`)
+					.bind(fromPath, srcMeta.version)
 					.first<{ content: string }>()
 					.catch(() => null)
 			: null;
@@ -1480,10 +1704,22 @@ export class VaultService {
 			throw err;
 		}
 
+		const overwrittenDestBytes = destExisting && destExisting.deleted === 0 ? destExisting.size : 0;
+		adjustR2UsageCache({
+			filesBytes: -overwrittenDestBytes,
+			objectCount: overwrittenDestBytes > 0 ? -1 : 0,
+		});
+
 		if (destExisting && destExisting.deleted === 0) {
-			await this.archivePreviousObject(destExisting, "overwrite", input.updatedBy);
+			await this.archivePreviousObject(destExisting, "overwrite", input.updatedBy).catch((err) => {
+				console.warn("Destination revision archive skipped after move:", err);
+				return false;
+			});
 		}
-		await this.archivePreviousObject(srcMeta, "delete", input.updatedBy);
+		await this.archivePreviousObject(srcMeta, "delete", input.updatedBy).catch((err) => {
+			console.warn("Source revision archive skipped after move:", err);
+			return false;
+		});
 		await this.removeFromSearchIndex(fromPath).catch(() => {});
 
 		if (srcIndexed && shouldIndexText(toPath, toRecord.size)) {
@@ -1499,7 +1735,6 @@ export class VaultService {
 		if (isAgentsInstructionPath(fromPath) || isAgentsInstructionPath(toRecord.path)) {
 			agentsMdCache.delete(this.db);
 		}
-		r2UsageCache.clear();
 
 		await this.notifyHub({
 			seq: toRecord.seq,
@@ -1734,7 +1969,8 @@ export class VaultService {
 			const text =
 				indexed && indexed.version === meta.version
 					? indexed.content
-					: (await this.readNoteText(meta.path)).content;
+					: (await this.readNoteText(meta.path, { maxBytes: MAX_SEARCH_SINGLE_FILE_BYTES }))
+							.content;
 			const maxMatches =
 				options.maxMatchesPerFile !== undefined
 					? Math.max(1, Math.min(options.maxMatchesPerFile, 50))
@@ -1767,26 +2003,34 @@ export class VaultService {
 			console.warn("Search index catch-up skipped:", err);
 		});
 
-		const normalizedPrefix = options.prefix ? normalizeVaultPath(options.prefix) : "";
+		const normalizedPrefix = cleanOptionalPrefix(options.prefix);
 		const prefixLike = normalizedPrefix ? `${normalizedPrefix.replace(/[%_\\]/g, "\\$&")}/%` : "";
 		const pathSql = normalizedPrefix
-			? `SELECT path, version, updated_at
-			   FROM files
-			   WHERE deleted = 0
-			     AND (path = ? OR path LIKE ? ESCAPE '\\')
-			     AND instr(lower(path), ?) > 0
-			   ORDER BY updated_at DESC
+			? `SELECT f.path, f.version, f.updated_at
+			   FROM files f
+			   LEFT JOIN note_search_index i ON i.path = f.path
+			   WHERE f.deleted = 0
+			     AND (f.path = ? OR f.path LIKE ? ESCAPE '\\')
+			     AND (
+			       instr(COALESCE(i.path_lower, lower(f.path)), ?) > 0
+			       OR instr(f.path, ?) > 0
+			     )
+			   ORDER BY f.updated_at DESC
 			   LIMIT ?`
-			: `SELECT path, version, updated_at
-			   FROM files
-			   WHERE deleted = 0
-			     AND instr(lower(path), ?) > 0
-			   ORDER BY updated_at DESC
+			: `SELECT f.path, f.version, f.updated_at
+			   FROM files f
+			   LEFT JOIN note_search_index i ON i.path = f.path
+			   WHERE f.deleted = 0
+			     AND (
+			       instr(COALESCE(i.path_lower, lower(f.path)), ?) > 0
+			       OR instr(f.path, ?) > 0
+			     )
+			   ORDER BY f.updated_at DESC
 			   LIMIT ?`;
 		const pathLimit = Math.max(maxResults * 4, 50);
 		const pathStmt = normalizedPrefix
-			? this.db.prepare(pathSql).bind(normalizedPrefix, prefixLike, qLower, pathLimit)
-			: this.db.prepare(pathSql).bind(qLower, pathLimit);
+			? this.db.prepare(pathSql).bind(normalizedPrefix, prefixLike, qLower, q, pathLimit)
+			: this.db.prepare(pathSql).bind(qLower, q, pathLimit);
 		const pathRows =
 			(await pathStmt.all<{ path: string; version: number; updated_at: number }>()).results ?? [];
 
@@ -1817,32 +2061,52 @@ export class VaultService {
 		const queryIndexedRows = async (
 			whereSql: string,
 			bindings: Array<string | number>,
-			rowLimit: number,
+			totalRowLimit: number,
 		) => {
-			const prefixClause = normalizedPrefix ? `AND (i.path = ? OR i.path LIKE ? ESCAPE '\\')` : "";
-			const sql = `
-				SELECT i.path, i.version, i.updated_at, i.content
-				FROM note_search_index i
-				JOIN files f ON f.path = i.path
-				WHERE f.deleted = 0
-				  ${prefixClause}
-				  AND (${whereSql})
-				ORDER BY i.updated_at DESC
-				LIMIT ?
-			`;
-			const allBinds: Array<string | number> = normalizedPrefix
-				? [normalizedPrefix, prefixLike, ...bindings, rowLimit]
-				: [...bindings, rowLimit];
-			const res = await this.db
-				.prepare(sql)
-				.bind(...allBinds)
-				.all<{ path: string; version: number; updated_at: number; content: string }>();
-			return res.results ?? [];
+			const prefixClause = normalizedPrefix ? `AND (f.path = ? OR f.path LIKE ? ESCAPE '\\')` : "";
+			const collected: Array<{
+				path: string;
+				version: number;
+				updated_at: number;
+				content: string;
+			}> = [];
+			let scannedBytes = 0;
+			let offset = 0;
+
+			while (collected.length < totalRowLimit && scannedBytes < MAX_SEARCH_SCAN_BYTES) {
+				const pageSize = Math.min(MAX_SEARCH_QUERY_PAGE_ROWS, totalRowLimit - collected.length);
+				const sql = `
+					SELECT f.path, f.version, f.updated_at, i.content
+					FROM note_search_index i
+					JOIN files f ON f.path = i.path
+					WHERE f.deleted = 0
+					  ${prefixClause}
+					  AND (${whereSql})
+					ORDER BY f.updated_at DESC, f.path ASC
+					LIMIT ? OFFSET ?
+				`;
+				const allBinds: Array<string | number> = normalizedPrefix
+					? [normalizedPrefix, prefixLike, ...bindings, pageSize, offset]
+					: [...bindings, pageSize, offset];
+				const res = await this.db
+					.prepare(sql)
+					.bind(...allBinds)
+					.all<{ path: string; version: number; updated_at: number; content: string }>();
+				const page = res.results ?? [];
+				for (const row of page) {
+					collected.push(row);
+					scannedBytes += row.content.length;
+					if (scannedBytes >= MAX_SEARCH_SCAN_BYTES) break;
+				}
+				if (page.length < pageSize) break;
+				offset += page.length;
+			}
+			return collected;
 		};
 
 		// 2. Exact phrase content matches in D1 SQLite index (zero R2 reads).
 		const phraseRows = await queryIndexedRows(
-			`instr(lower(i.content), ?) > 0`,
+			`instr(COALESCE(i.content_lower, lower(i.content)), ?) > 0`,
 			[qLower],
 			maxResults * 2,
 		);
@@ -1869,7 +2133,10 @@ export class VaultService {
 		if (terms.length > 1 && results.length < maxResults) {
 			const andClause = terms
 				.slice(0, 6)
-				.map(() => `instr(lower(i.path || char(10) || i.content), ?) > 0`)
+				.map(
+					() =>
+						`instr(COALESCE(i.path_lower, lower(i.path)) || char(10) || COALESCE(i.content_lower, lower(i.content)), ?) > 0`,
+				)
 				.join(" AND ");
 			const tokenRows = await queryIndexedRows(andClause, terms.slice(0, 6), maxResults * 2);
 			for (const row of tokenRows) {
@@ -1954,6 +2221,7 @@ export class VaultService {
 							Authorization: `Bearer ${apiToken}`,
 							"Content-Type": "application/json",
 						},
+						signal: AbortSignal.timeout(R2_METRICS_TIMEOUT_MS),
 					},
 				);
 				if (!res.ok) {
@@ -2003,10 +2271,7 @@ export class VaultService {
 							cached: false,
 							checkedAt: now,
 						};
-						r2UsageCache.set(cacheKey, {
-							expiresAt: now + R2_USAGE_CACHE_TTL_MS,
-							report,
-						});
+						setR2UsageCache(cacheKey, now + R2_USAGE_CACHE_TTL_MS, report);
 						return report;
 					}
 				}
@@ -2032,10 +2297,7 @@ export class VaultService {
 			checkedAt: now,
 			...(apiError ? { apiError } : {}),
 		};
-		r2UsageCache.set(cacheKey, {
-			expiresAt: now + R2_USAGE_CACHE_TTL_MS,
-			report: estimateReport,
-		});
+		setR2UsageCache(cacheKey, now + R2_USAGE_CACHE_TTL_MS, estimateReport);
 		return estimateReport;
 	}
 
@@ -2118,7 +2380,7 @@ export class VaultService {
 
 	async listFilePaths(prefix?: string, limit = 5000): Promise<string[]> {
 		await this.ensureSchema();
-		const normalizedPrefix = prefix ? normalizeVaultPath(prefix) : "";
+		const normalizedPrefix = cleanOptionalPrefix(prefix);
 		if (normalizedPrefix) {
 			const prefixLike = `${normalizedPrefix.replace(/[%_\\]/g, "\\$&")}/%`;
 			const rows = await this.db
@@ -2150,21 +2412,29 @@ export class VaultService {
 		if (cached && cached.expiresAt > now) {
 			return cached.content;
 		}
+		await this.ensureSchema();
 		let content: string | null = null;
-		for (const candidate of ["AGENTS.md", "agents.md"]) {
-			try {
-				const meta = await this.getFileMeta(candidate);
-				if (meta && meta.deleted === 0) {
-					const { content: text } = await this.readNoteText(candidate);
-					const trimmed = text.trim();
+		try {
+			const row = await this.db
+				.prepare(
+					`SELECT path, size, r2_key
+					 FROM files
+					 WHERE deleted = 0 AND lower(path) = 'agents.md'
+					 ORDER BY CASE WHEN path = 'AGENTS.md' THEN 0 ELSE 1 END, updated_at DESC
+					 LIMIT 1`,
+				)
+				.first<{ path: string; size: number; r2_key: string | null }>();
+			if (row && row.size <= MAX_SEARCH_SINGLE_FILE_BYTES) {
+				const obj = await this.bucket.get(resolveFileR2Key(row));
+				if (obj) {
+					const trimmed = (await obj.text()).trim();
 					if (trimmed) {
 						content = trimmed;
-						break;
 					}
 				}
-			} catch {
-				// Ignore missing candidate
 			}
+		} catch {
+			// Ignore missing or unreadable AGENTS.md
 		}
 		agentsMdCache.set(this.db, {
 			expiresAt: now + AGENTS_CACHE_TTL_MS,

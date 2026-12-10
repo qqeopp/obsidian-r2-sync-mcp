@@ -26,7 +26,7 @@ function getSyncHub(env: Env): DurableObjectNamespace<SyncHub> | null {
 		: null;
 }
 
-const MAX_SYNC_FILE_BYTES = 85 * 1024 * 1024;
+const MAX_SYNC_FILE_BYTES = 30 * 1024 * 1024;
 const WS_TICKET_HEX_REGEX = /^[0-9a-f]{48}$/i;
 const SYNC_AUTH_MAX_FAILURES = 20;
 const SYNC_AUTH_WINDOW_SECONDS = 60;
@@ -67,7 +67,7 @@ function buildFileHeaders(meta: FileRecord, contentLength: number): Record<strin
 		"X-Vault-Sha256": meta.sha256,
 		"X-Vault-Size": String(meta.size),
 		"X-Vault-Updated-At": String(meta.updated_at),
-		"X-Vault-Updated-By": meta.updated_by,
+		"X-Vault-Updated-By": sanitizeDeviceId(meta.updated_by),
 	};
 }
 
@@ -281,12 +281,23 @@ export function createSyncRouter(): Hono<{ Bindings: Env; Variables: { wsDeviceI
 	app.get("/files", async (c) => {
 		const prefix = c.req.query("prefix");
 		const includeDeleted = c.req.query("includeDeleted") === "1";
+		const cursor = c.req.query("cursor") || undefined;
+		const limitParam = c.req.query("limit");
+		let limit = 5000;
+		if (limitParam !== undefined && limitParam !== "") {
+			limit = Number(limitParam);
+			if (!Number.isInteger(limit) || limit < 1) {
+				return c.json({ error: "Invalid 'limit' parameter" }, 400);
+			}
+		}
 		const vault = new VaultService(c.env);
-		const [latestSeq, files] = await Promise.all([
-			vault.getLatestSeq(),
-			vault.listFiles({ prefix: prefix || undefined, includeDeleted, limit: 5000 }),
-		]);
-		return c.json({ latestSeq, files });
+		const snapshot = await vault.listFilesSnapshot({
+			prefix: prefix || undefined,
+			includeDeleted,
+			limit,
+			cursor,
+		});
+		return c.json(snapshot);
 	});
 
 	app.get("/file", async (c) => {
@@ -321,18 +332,22 @@ export function createSyncRouter(): Hono<{ Bindings: Env; Variables: { wsDeviceI
 			}
 
 			const length = end - start + 1;
-			const { meta: rangeMeta, object } = await vault.readFileRange(path, {
+			const object = await vault.readFileRangeByMeta(meta, {
 				offset: start,
 				length,
 			});
-			if (rangeMeta.version !== meta.version || end >= rangeMeta.size) {
+			if (!object) {
+				return c.json({ error: `Concurrent modification while reading range for ${path}` }, 409);
+			}
+			if (object.size !== meta.size || end >= object.size) {
+				await object.body?.cancel().catch(() => {});
 				return c.json({ error: `Concurrent modification while reading range for ${path}` }, 409);
 			}
 			return new Response(object.body, {
 				status: 206,
 				headers: {
-					...buildFileHeaders(rangeMeta, length),
-					"Content-Range": `bytes ${start}-${end}/${rangeMeta.size}`,
+					...buildFileHeaders(meta, length),
+					"Content-Range": `bytes ${start}-${end}/${meta.size}`,
 				},
 			});
 		}
@@ -640,7 +655,7 @@ export function createSyncRouter(): Hono<{ Bindings: Env; Variables: { wsDeviceI
 				"X-Revision-Sha256": revision.sha256,
 				"X-Revision-Reason": revision.reason,
 				"X-Revision-Created-At": String(revision.created_at),
-				"X-Revision-Created-By": revision.created_by,
+				"X-Revision-Created-By": sanitizeDeviceId(revision.created_by),
 			},
 		});
 	});

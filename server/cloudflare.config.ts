@@ -53,7 +53,9 @@ function resolveSetting(envKey: string, fileValue: string | undefined, fallback 
 
 function hasOptionalSecret(secretKey: string): boolean {
 	if (cleanValue(process.env[secretKey])) return true;
-	const secretsPath = join(dirname(fileURLToPath(import.meta.url)), ".dev.vars");
+	const customSecretsPath = process.env.CF_SECRETS_FILE?.trim();
+	const secretsPath =
+		customSecretsPath || join(dirname(fileURLToPath(import.meta.url)), ".dev.vars");
 	if (!existsSync(secretsPath)) return false;
 	const lines = readFileSync(secretsPath, "utf8").split(/\r?\n/);
 	const regex = new RegExp(`^\\s*(?:export\\s+)?${secretKey}\\s*=(.*)$`);

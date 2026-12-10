@@ -83,7 +83,7 @@ export class SyncHub extends DurableObject<Env> {
 		const pair = new WebSocketPair();
 		const [client, server] = Object.values(pair);
 
-		this.ctx.acceptWebSocket(server, [deviceId]);
+		this.ctx.acceptWebSocket(server);
 		const attachment: SocketAttachment = { deviceId, connectedAt: Date.now() };
 		server.serializeAttachment(attachment);
 
@@ -137,8 +137,11 @@ export class SyncHub extends DurableObject<Env> {
 	}
 
 	webSocketClose(ws: WebSocket, code: number, reason: string, _wasClean: boolean): void {
+		// RFC 6455 forbids passing pseudo-codes 1005/1006/1015 to ws.close().
+		const safeCode =
+			code === 1005 || code === 1006 || code === 1015 || code < 1000 || code > 4999 ? 1000 : code;
 		try {
-			ws.close(code, reason);
+			ws.close(safeCode, reason);
 		} catch {
 			// Already closed
 		}

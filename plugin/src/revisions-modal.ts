@@ -129,12 +129,17 @@ export class RevisionHistoryModal extends Modal {
 		this.errorText = null;
 		this.render();
 		try {
-			await this.plugin.restoreFileRevision(this.filePath, rev.version);
+			const synced = await this.plugin.restoreFileRevision(this.filePath, rev.version);
 			new Notice(
-				tr(
-					`已将 ${this.filePath} 恢复至 v${rev.version} 并同步到云端与本地。`,
-					`Restored ${this.filePath} to v${rev.version} and synced.`,
-				),
+				synced
+					? tr(
+							`已将 ${this.filePath} 恢复至 v${rev.version} 并同步到云端与本地。`,
+							`Restored ${this.filePath} to v${rev.version} and synced.`,
+						)
+					: tr(
+							`云端已将 ${this.filePath} 恢复至 v${rev.version}，但本地拉取未完成，请点击「立即同步」。`,
+							`Restored ${this.filePath} to v${rev.version} in cloud, but local sync did not complete; click Sync now.`,
+						),
 				6000,
 			);
 			if (this.closed) return;

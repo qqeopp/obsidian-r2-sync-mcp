@@ -70,6 +70,16 @@ export function hasControlChar(value: string): boolean {
 	return false;
 }
 
+export function hasNonAsciiOrControl(value: string): boolean {
+	for (let i = 0; i < value.length; i++) {
+		const code = value.charCodeAt(i);
+		if (code < 0x20 || code > 0x7e) {
+			return true;
+		}
+	}
+	return false;
+}
+
 export function sanitizeDeviceId(raw: string | undefined | null): string {
 	if (!raw) return "obsidian-client";
 	let cleaned = "";
@@ -78,7 +88,7 @@ export function sanitizeDeviceId(raw: string | undefined | null): string {
 		if ((code >= 0x00 && code <= 0x1f) || (code >= 0x7f && code <= 0x9f)) {
 			continue;
 		}
-		cleaned += ch;
+		cleaned += code <= 0x7e ? ch : encodeURIComponent(ch);
 	}
 	const trimmed = cleaned.trim();
 	return (trimmed || "obsidian-client").slice(0, 128);
@@ -221,7 +231,8 @@ const UNSAFE_SERVE_MIME_TYPES = new Set([
 
 export function sanitizeContentType(rawContentType: string | undefined, path: string): string {
 	const fallback = guessContentType(path);
-	const candidate = rawContentType && !hasControlChar(rawContentType) ? rawContentType.trim() : "";
+	const candidate =
+		rawContentType && !hasNonAsciiOrControl(rawContentType) ? rawContentType.trim() : "";
 	const chosen = candidate || fallback;
 	const baseMime = chosen.split(";")[0]?.trim().toLowerCase() ?? "";
 	if (!baseMime || !baseMime.includes("/") || UNSAFE_SERVE_MIME_TYPES.has(baseMime)) {

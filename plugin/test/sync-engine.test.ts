@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { QuotaExceededApiError } from "../src/api-client";
 import { sha256Hex } from "../src/crypto";
 import { threeWayMerge } from "../src/merge";
 import {
@@ -12,6 +13,7 @@ import {
 	type RemoteFileChange,
 	shouldIgnorePath,
 	SyncEngine,
+	type SyncLogLevel,
 	type SyncProgressEvent,
 	type SyncState,
 	type SyncTransport,
@@ -580,6 +582,7 @@ describe("SyncEngine", () => {
 		expect(res.stats.moved).toBe(2);
 		expect(res.stats.pushed).toBe(0);
 		expect(res.stats.deletedRemote).toBe(0);
+		expect(state.lastSeq).toBe(transport.seq);
 		expect(transport.putCalls).toEqual([]);
 		expect(transport.deleteCalls).toEqual([]);
 		expect(transport.moveCalls).toHaveLength(2);
@@ -939,5 +942,225 @@ describe("SyncEngine", () => {
 		expect(res.stats.changedFiles).toEqual([
 			{ path: "Inbox/from-mcp.md", action: "pull" },
 		]);
+	});
+
+	it("treats putFile 409 conflict with identical sha256 as idempotent success without downloading or creating conflict copies", async () => {
+		const baseTransport = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.seed("Assets/photo.png", "identical-png-bytes", 1000);
+		const remoteMeta = await baseTransport.applyRemote("Assets/photo.png", "identical-png-bytes", "mac");
+
+		let downloadCalls = 0;
+		const retryConflictTransport: SyncTransport = {
+			getChanges: async () => ({ latestSeq: 0, hasMore: false, changes: [] }),
+			downloadFile: async (path, options) => {
+				downloadCalls++;
+				return baseTransport.downloadFile(path, options);
+			},
+			deleteFile: (p, b) => baseTransport.deleteFile(p, b),
+			putFile: async () => ({ status: "conflict", current: remoteMeta }),
+		};
+
+		const engine = new SyncEngine(vault, retryConflictTransport, {
+			deviceId: "mac",
+			ignoredPaths: [],
+		});
+		const res = await engine.runSync({ lastSeq: 0, syncedFiles: {} });
+		expect(downloadCalls).toBe(0);
+		expect(res.stats.conflicts).toBe(0);
+		expect(res.stats.errors).toEqual([]);
+		expect(res.nextState.syncedFiles["Assets/photo.png"]?.version).toBe(remoteMeta.version);
+		expect(res.nextState.lastSeq).toBe(remoteMeta.seq);
+		expect([...vault.files.keys()]).toEqual(["Assets/photo.png"]);
+	});
+
+	it("checkpoints committed moves before local MassDeleteGuardError aborts step 2a", async () => {
+		const transport = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.listEntries = async () =>
+			[...vault.files.entries()].map(([path, buf]) => ({
+				path,
+				size: buf.byteLength,
+				mtime: vault.mtimes.get(path) ?? 1000,
+			}));
+		for (let i = 1; i <= 10; i++) {
+			vault.seed(`Notes/n${i}.md`, `Unique note content #${i}\n`, 1000);
+		}
+		const baseEngine = new SyncEngine(vault, transport, { deviceId: "mac", ignoredPaths: [] });
+		const state = (await baseEngine.runSync({ lastSeq: 0, syncedFiles: {} })).nextState;
+
+		// Move n1 -> moved-n1, and delete n2..n7 (6/10 >= 50% triggers local MassDeleteGuardError)
+		await vault.remove("Notes/n1.md");
+		vault.seed("Notes/moved-n1.md", "Unique note content #1\n", 2000);
+		for (let i = 2; i <= 7; i++) {
+			await vault.remove(`Notes/n${i}.md`);
+		}
+
+		const checkpoints: SyncState[] = [];
+		const guardedEngine = new SyncEngine(vault, transport, {
+			deviceId: "mac",
+			ignoredPaths: [],
+			pendingRenames: new Map([["Notes/n1.md", "Notes/moved-n1.md"]]),
+			onProgress: (s) => {
+				checkpoints.push(s);
+			},
+		});
+
+		await expect(guardedEngine.runSync(state)).rejects.toBeInstanceOf(MassDeleteGuardError);
+		const lastCheckpoint = checkpoints.at(-1);
+		expect(lastCheckpoint?.syncedFiles["Notes/moved-n1.md"]).toBeDefined();
+		expect(lastCheckpoint?.syncedFiles["Notes/n1.md"]).toBeUndefined();
+		expect(lastCheckpoint?.lastSeq).toBe(transport.seq);
+	});
+
+	it("allows pulls and remote deletions when blockUploads is set, and stops further pushes immediately on HTTP 507", async () => {
+		const transport = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.seed("Notes/keep.md", "v1", 1000);
+		vault.seed("Notes/delete-me.md", "big-old-file", 1000);
+
+		const initEngine = new SyncEngine(vault, transport, { deviceId: "mac", ignoredPaths: [] });
+		const state = (await initEngine.runSync({ lastSeq: 0, syncedFiles: {} })).nextState;
+
+		// Remote updates keep.md; locally user deletes delete-me.md and creates new-note.md while over quota
+		await transport.applyRemote("Notes/keep.md", "v2 from remote");
+		await vault.remove("Notes/delete-me.md");
+		vault.seed("Notes/new-note.md", "blocked upload", 2000);
+		transport.putCalls = [];
+		transport.deleteCalls = [];
+
+		const blockedEngine = new SyncEngine(vault, transport, {
+			deviceId: "mac",
+			ignoredPaths: [],
+			blockUploads: true,
+		});
+		const blockedRes = await blockedEngine.runSync(state);
+		expect(blockedRes.stats.pulled).toBe(1);
+		expect(blockedRes.stats.deletedRemote).toBe(1);
+		expect(blockedRes.stats.pushed).toBe(0);
+		expect(blockedRes.stats.quotaBlocked).toBe(true);
+		expect(vault.readText("Notes/keep.md")).toBe("v2 from remote");
+		expect(transport.records.get("Notes/delete-me.md")?.meta.deleted).toBe(1);
+		expect(transport.putCalls).toEqual([]);
+
+		// Server HTTP 507 mid-push stops subsequent sequential uploads and invokes onQuotaExceeded
+		const vault507 = new MemoryVaultIO();
+		const bigA = new Uint8Array(3 * 1024 * 1024);
+		bigA.fill(1);
+		const bigB = new Uint8Array(3 * 1024 * 1024);
+		bigB.fill(2);
+		vault507.files.set("Large/a.bin", bigA.buffer);
+		vault507.files.set("Large/b.bin", bigB.buffer);
+		let putCount = 0;
+		let quotaNotified = 0;
+		const quotaTransport: SyncTransport = {
+			getChanges: async () => ({ latestSeq: 0, hasMore: false, changes: [] }),
+			downloadFile: async () => new ArrayBuffer(0),
+			deleteFile: async () => ({ status: "ok", file: null, alreadyDeleted: true }),
+			putFile: async () => {
+				putCount++;
+				throw new QuotaExceededApiError("Upload failed (507): R2 quota exceeded");
+			},
+		};
+		const engine507 = new SyncEngine(vault507, quotaTransport, {
+			deviceId: "mac",
+			ignoredPaths: [],
+			onQuotaExceeded: () => {
+				quotaNotified++;
+			},
+		});
+		const res507 = await engine507.runSync({ lastSeq: 0, syncedFiles: {} });
+		expect(putCount).toBe(1);
+		expect(quotaNotified).toBe(1);
+		expect(res507.stats.quotaBlocked).toBe(true);
+	});
+
+	it("skips 3-way merge for forcePullPaths (explicit revision restore) so unwanted local edits are backed up rather than merged back", async () => {
+		const transport = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.seed("Notes/doc.md", "Line 1\nLine 2\nLine 3\n", 1000);
+
+		const initEngine = new SyncEngine(vault, transport, { deviceId: "mac", ignoredPaths: [] });
+		const state = (await initEngine.runSync({ lastSeq: 0, syncedFiles: {} })).nextState;
+
+		// Remote restores an older revision changing Line 3; local user had unwanted edits on Line 1
+		await transport.applyRemote("Notes/doc.md", "Line 1\nLine 2\nLine 3 (restored v1)\n");
+		vault.seed("Notes/doc.md", "Line 1 (unwanted local edit)\nLine 2\nLine 3\n", 2000);
+		transport.putCalls = [];
+
+		const restoreEngine = new SyncEngine(vault, transport, {
+			deviceId: "mac",
+			ignoredPaths: [],
+			forcePullPaths: new Set(["Notes/doc.md"]),
+		});
+		const res = await restoreEngine.runSync(state);
+		expect(res.stats.merged).toBe(0);
+		expect(res.stats.pulled).toBe(1);
+		expect(res.stats.conflicts).toBe(1);
+		expect(transport.putCalls).not.toContain("Notes/doc.md");
+		expect(vault.readText("Notes/doc.md")).toBe("Line 1\nLine 2\nLine 3 (restored v1)\n");
+		expect(fromBuf(transport.records.get("Notes/doc.md")!.data)).toBe(
+			"Line 1\nLine 2\nLine 3 (restored v1)\n",
+		);
+		const backups = [...vault.files.keys()].filter((k) => k.includes("(conflict mac"));
+		expect(backups).toHaveLength(1);
+		expect(vault.readText(backups[0]!)).toBe("Line 1 (unwanted local edit)\nLine 2\nLine 3\n");
+	});
+
+	it("rejects non-UTF-8 bytes in 3-way merge and falls back to binary-safe conflict copy without U+FFFD corruption", async () => {
+		const transport = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.seed("Notes/legacy.txt", "Base line 1\nBase line 2\n", 1000);
+
+		const initEngine = new SyncEngine(vault, transport, { deviceId: "mac", ignoredPaths: [] });
+		const state = (await initEngine.runSync({ lastSeq: 0, syncedFiles: {} })).nextState;
+
+		await transport.applyRemote("Notes/legacy.txt", "Base line 1\nBase line 2 (remote)\n");
+		const invalidUtf8 = new Uint8Array([0xff, 0xfe, 0x80, 0x41, 0x0a]);
+		vault.files.set("Notes/legacy.txt", invalidUtf8.slice().buffer);
+		vault.mtimes.set("Notes/legacy.txt", 2000);
+
+		const res = await initEngine.runSync(state);
+		expect(res.stats.merged).toBe(0);
+		expect(res.stats.conflicts).toBe(1);
+		const conflictPath = [...vault.files.keys()].find((k) => k.includes("(conflict mac"));
+		expect(conflictPath).toBeDefined();
+		expect(Array.from(new Uint8Array(vault.files.get(conflictPath!)!))).toEqual(Array.from(invalidUtf8));
+	});
+
+	it("emits explicit log levels so filenames containing error/failed/失败 are not misclassified as errors", async () => {
+		const transport = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.seed("Notes/error-handling-failed-失败.md", "# Guide\n", 1000);
+
+		const logs: Array<{ msg: string; level?: SyncLogLevel }> = [];
+		const engine = new SyncEngine(vault, transport, {
+			deviceId: "mac",
+			ignoredPaths: [],
+			onLog: (msg, level) => logs.push({ msg, level }),
+		});
+
+		await engine.runSync({ lastSeq: 0, syncedFiles: {} });
+		const uploadLog = logs.find((l) => l.msg.includes("error-handling-failed-失败.md"));
+		expect(uploadLog).toBeDefined();
+		expect(uploadLog?.level).toBe("info");
+	});
+
+	it("skips onProgress checkpoint writes on 0-change pull-only catch-up syncs", async () => {
+		const server = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		let checkpoints = 0;
+		const engine = new SyncEngine(vault, server, {
+			deviceId: "dev-1",
+			ignoredPaths: [],
+			mode: "pull-only",
+			onProgress: () => {
+				checkpoints++;
+			},
+		});
+
+		const res = await engine.runSync({ lastSeq: 0, syncedFiles: {} });
+		expect(res.stats.pulled).toBe(0);
+		expect(checkpoints).toBe(0);
 	});
 });

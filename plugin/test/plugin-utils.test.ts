@@ -15,6 +15,7 @@ import {
 	validateServerUrl,
 } from "../src/format";
 import { setLocale } from "../src/i18n";
+import { sanitizeLoadedSettings } from "../src/settings";
 import {
 	createObsidianVaultIO,
 	InternalWriteTracker,
@@ -270,5 +271,71 @@ describe("plugin utilities, security validators, and VaultIO", () => {
 		expect(listedPaths).toContain("Notes/normal.md");
 		expect(listedPaths).not.toContain(".obsidian/appearance.json");
 		expect(listedPaths).not.toContain(".obsidian-custom/plugins/evil/main.js");
+	});
+
+	it("sanitizeLoadedSettings drops obsolete keys like syncCoreConfig and strictly validates booleans and numbers", () => {
+		const sanitized = sanitizeLoadedSettings(
+			{
+				language: "zh",
+				serverUrl: "  https://sync.example.com  ",
+				syncToken: "  secret-token  ",
+				deviceId: "",
+				syncOnStartup: "false",
+				autoSyncPaused: null,
+				realtimeSyncEnabled: 1,
+				syncOnEditDebounceSeconds: "8",
+				autoSyncIntervalMinutes: 999,
+				maxFileSizeMB: 150,
+				quotaGb: 0.01,
+				quotaStopPercent: 90,
+				ignoredPathsText: ".obsidian/\nPrivate/",
+				syncCoreConfig: true,
+				legacyExtraKey: { nested: true },
+			},
+			() => "device-fallback",
+		);
+
+		expect("syncCoreConfig" in sanitized).toBe(false);
+		expect("legacyExtraKey" in sanitized).toBe(false);
+		expect(sanitized).toEqual({
+			language: "zh",
+			serverUrl: "https://sync.example.com",
+			syncToken: "secret-token",
+			deviceId: "device-fallback",
+			syncOnStartup: true,
+			autoSyncPaused: false,
+			realtimeSyncEnabled: true,
+			syncOnEditDebounceSeconds: 8,
+			autoSyncIntervalMinutes: 120,
+			maxFileSizeMB: 150,
+			quotaGb: 0.1,
+			quotaStopPercent: 90,
+			ignoredPathsText: ".obsidian/\nPrivate/",
+		});
+	});
+
+	it("normalizes NFD vault paths to NFC in buildAllEntries and InternalWriteTracker", async () => {
+		const nfdPath = "Notes/cafe\u0301.md";
+		const nfcPath = "Notes/caf\u00e9.md";
+		const sample = new Uint8Array([1, 2, 3]).buffer;
+		const { adapter } = createInMemoryAdapter({ [nfcPath]: sample });
+		const tracker = new InternalWriteTracker();
+		const vaultIO = createObsidianVaultIO(
+			{
+				adapter,
+				configDir: ".obsidian",
+				getFiles: () => [{ path: nfdPath, stat: { size: sample.byteLength, mtime: 1234 } }],
+			},
+			tracker,
+		);
+
+		expect(await vaultIO.listFiles()).toEqual([nfcPath]);
+		expect(await vaultIO.listEntries!()).toEqual([{ path: nfcPath, size: 3, mtime: 1234 }]);
+
+		tracker.mark(nfcPath, { size: 3, mtime: 1234 });
+		expect(tracker.isInternalPath(nfdPath)).toBe(true);
+		expect(tracker.isInternalFile({ path: nfdPath, stat: { size: 3, mtime: 1234 } }, "write")).toBe(
+			true,
+		);
 	});
 });

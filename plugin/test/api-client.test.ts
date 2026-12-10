@@ -9,8 +9,19 @@ vi.mock("obsidian", () => ({
 	requestUrl: mockRequestUrl,
 }));
 
-import { CloudSyncApiClient } from "../src/api-client";
-import { RealtimeSyncClient } from "../src/realtime";
+import {
+	CloudSyncApiClient,
+	MULTIPART_THRESHOLD_BYTES,
+	QuotaExceededApiError,
+} from "../src/api-client";
+import {
+	CONNECT_TIMEOUT_MS,
+	HEARTBEAT_INTERVAL_MS,
+	PONG_TIMEOUT_MS,
+	RealtimeSyncClient,
+	type RealtimeState,
+	type RealtimeStateMeta,
+} from "../src/realtime";
 
 function jsonResponse(status: number, body: unknown, text?: string): RequestUrlResponse {
 	const rawText = text ?? JSON.stringify(body);
@@ -63,6 +74,8 @@ describe("CloudSyncApiClient and RealtimeSyncClient security", () => {
 			caught = err as Error;
 		}
 		expect(caught).toBeInstanceOf(Error);
+		expect(caught).toBeInstanceOf(QuotaExceededApiError);
+		expect((caught as QuotaExceededApiError).status).toBe(507);
 		expect(mockRequestUrl).toHaveBeenCalledTimes(1);
 		expect(caught!.message).toContain("(507)");
 		expect(caught!.message.length).toBeLessThan(260);
@@ -201,5 +214,144 @@ describe("CloudSyncApiClient and RealtimeSyncClient security", () => {
 				expectedSha256: "a".repeat(64),
 			}),
 		).rejects.toThrow(/version change|integrity mismatch/i);
+	});
+
+	it("aligns multipart upload threshold <= 25 MB and uses multipart endpoints above threshold", async () => {
+		expect(MULTIPART_THRESHOLD_BYTES).toBeLessThanOrEqual(25 * 1024 * 1024);
+		expect(MULTIPART_THRESHOLD_BYTES).toBe(15 * 1024 * 1024);
+
+		const bigBuf = new Uint8Array(MULTIPART_THRESHOLD_BYTES + 1).buffer;
+		mockRequestUrl.mockResolvedValueOnce(
+			jsonResponse(200, {
+				unchanged: true,
+				file: {
+					path: "Media/large.bin",
+					sha256: "a".repeat(64),
+					size: bigBuf.byteLength,
+					content_type: "application/octet-stream",
+					version: 1,
+					seq: 5,
+					deleted: 0,
+					updated_at: 1000,
+					updated_by: "dev-1",
+				},
+			}),
+		);
+
+		const client = new CloudSyncApiClient("https://sync.example.com", "secret", "dev-1");
+		const res = await client.putFile("Media/large.bin", bigBuf, 0, { sha256: "a".repeat(64) });
+		expect(res.status).toBe("ok");
+		expect(mockRequestUrl).toHaveBeenCalledTimes(1);
+		expect(mockRequestUrl.mock.calls[0]?.[0].url).toBe("https://sync.example.com/sync/multipart/start");
+	});
+
+	it("enforces 25s heartbeat, 10s pong timeout on heartbeat & reconnectNow, 15s connect timeout, and passes close codes", async () => {
+		expect(HEARTBEAT_INTERVAL_MS).toBe(25_000);
+		expect(PONG_TIMEOUT_MS).toBe(10_000);
+		expect(CONNECT_TIMEOUT_MS).toBe(15_000);
+
+		vi.useFakeTimers();
+		try {
+			const sockets: FakeSocket[] = [];
+			class FakeSocket {
+				static CONNECTING = 0;
+				static OPEN = 1;
+				static CLOSING = 2;
+				static CLOSED = 3;
+				readyState = FakeSocket.CONNECTING;
+				sent: string[] = [];
+				closedWith: Array<{ code?: number; reason?: string }> = [];
+				listeners = new Map<string, Array<(ev: unknown) => void>>();
+
+				constructor(public url: string) {
+					sockets.push(this);
+				}
+
+				addEventListener(type: string, cb: (ev: unknown) => void) {
+					const list = this.listeners.get(type) ?? [];
+					list.push(cb);
+					this.listeners.set(type, list);
+				}
+
+				emit(type: string, ev: unknown = {}) {
+					for (const cb of this.listeners.get(type) ?? []) {
+						cb(ev);
+					}
+				}
+
+				send(data: string) {
+					this.sent.push(data);
+				}
+
+				close(code?: number, reason?: string) {
+					this.readyState = FakeSocket.CLOSED;
+					this.closedWith.push({ code, reason });
+				}
+			}
+
+			vi.stubGlobal("WebSocket", FakeSocket);
+			const stateEvents: Array<{ state: RealtimeState; meta?: RealtimeStateMeta }> = [];
+			let ticketNum = 0;
+			const client = new RealtimeSyncClient({
+				getConfig: () => ({ serverUrl: "https://sync.example.com", deviceId: "dev-1" }),
+				getTicket: async () => `ticket-${++ticketNum}`,
+				getLastSeq: () => 0,
+				onRemoteChange: () => {},
+				onStateChange: (state, meta) => stateEvents.push({ state, meta }),
+			});
+
+			// 1. Connect timeout at 15s aborts stalled CONNECTING socket and reconnects
+			client.connect();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(sockets).toHaveLength(1);
+			const firstSock = sockets[0]!;
+			await vi.advanceTimersByTimeAsync(CONNECT_TIMEOUT_MS);
+			expect(firstSock.closedWith[0]?.code).toBe(4001);
+			expect(stateEvents.at(-1)).toMatchObject({ state: "disconnected", meta: { code: 4001 } });
+
+			// 2. Reconnect opens second socket; heartbeat pings at 25s and stays alive when pong arrives
+			await vi.advanceTimersByTimeAsync(2000);
+			await Promise.resolve();
+			expect(sockets).toHaveLength(2);
+			const secondSock = sockets[1]!;
+			secondSock.readyState = FakeSocket.OPEN;
+			secondSock.emit("open");
+			expect(stateEvents.at(-1)).toMatchObject({ state: "connected", meta: { reconnected: false } });
+
+			await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+			expect(secondSock.sent).toEqual(["ping"]);
+			secondSock.emit("message", { data: "pong" });
+			await vi.advanceTimersByTimeAsync(PONG_TIMEOUT_MS + 1000);
+			expect(client.getState()).toBe("connected");
+
+			// 3. reconnectNow() sends a ping probe; missing pong forces close after 10s
+			client.reconnectNow();
+			expect(secondSock.sent).toEqual(["ping", "ping"]);
+			await vi.advanceTimersByTimeAsync(PONG_TIMEOUT_MS);
+			expect(secondSock.closedWith[0]?.code).toBe(4000);
+			expect(client.getState()).toBe("disconnected");
+
+			// 4. Reconnect opens third socket with reconnected: true; error+close preserves code 1006
+			await vi.advanceTimersByTimeAsync(2000);
+			await Promise.resolve();
+			expect(sockets).toHaveLength(3);
+			const thirdSock = sockets[2]!;
+			thirdSock.readyState = FakeSocket.OPEN;
+			thirdSock.emit("open");
+			expect(stateEvents.at(-1)).toMatchObject({ state: "connected", meta: { reconnected: true } });
+
+			thirdSock.emit("error");
+			thirdSock.readyState = FakeSocket.CLOSED;
+			thirdSock.emit("close", { code: 1006, wasClean: false });
+			expect(stateEvents.at(-1)).toMatchObject({
+				state: "disconnected",
+				meta: { code: 1006, wasClean: false },
+			});
+
+			client.disconnect();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

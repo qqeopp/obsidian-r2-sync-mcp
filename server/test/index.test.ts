@@ -2,10 +2,23 @@ import { env, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vite-plus/test";
 import { sha256Hex } from "../src/auth/crypto.ts";
 import { handleOAuthAuthorize } from "../src/auth/oauth.ts";
+import { consumeRateLimitSlot, recordAuthFailure } from "../src/auth/rate-limit.ts";
+import { createVaultMcpHandler } from "../src/mcp/server.ts";
 import { createSyncRouter } from "../src/sync/routes.ts";
-import { parsePdfMarkdown } from "../src/vault/pdf.ts";
+import { mergeFrontmatter, splitFrontmatter } from "../src/vault/frontmatter.ts";
+import {
+	parsePdfMarkdown,
+	sanitizeExtractedText,
+	slicePdfPages,
+	truncateUtf16Safe,
+} from "../src/vault/pdf.ts";
 import { VaultService } from "../src/vault/service.ts";
-import { isMcpProtectedPath, normalizeVaultPath } from "../src/vault/types.ts";
+import {
+	isMcpProtectedPath,
+	normalizeVaultPath,
+	sanitizeContentType,
+	sanitizeDeviceId,
+} from "../src/vault/types.ts";
 
 const TEST_SYNC_TOKEN = "test-sync-token-0123456789abcdef";
 const TEST_ADMIN_PASSWORD = "test-admin-password-0123456789ab";
@@ -2375,5 +2388,730 @@ describe("Obsidian Cloud Sync + Remote MCP", () => {
 		expect(cappedSlidesJson.includedEndPage).toBeGreaterThan(10);
 		expect(cappedSlidesJson.includedEndPage).toBeLessThan(105);
 		expect(cappedSlidesJson.nextPage).toBe(cappedSlidesJson.includedEndPage + 1);
+	});
+
+	it("hardens PDF parsing, non-contiguous pagination, virtual chunking, charOffset continuation, control-char stripping, and UTF-16 surrogate safety", async () => {
+		// 1. Non-contiguous / skipped blank pages (1, 3, 4) — page 4 reachable & blank page 2 never loops
+		const sparseDoc = parsePdfMarkdown(
+			[
+				"# Sparse\x00Doc",
+				"x".repeat(3000),
+				"### Page 1",
+				"Alpha\x07 page one content.",
+				"### Page 3",
+				"Gamma page three content.",
+				"### Page 4",
+				"Delta page four content.",
+			].join("\n"),
+		);
+		expect(sparseDoc.metadata).not.toContain("\x00");
+		expect(sparseDoc.pages.map((p) => p.page)).toEqual([1, 3, 4]);
+		expect(sparseDoc.pages[0].content).not.toContain("\x07");
+
+		const allSparse = slicePdfPages(sparseDoc, { startPage: 1, maxChars: 20000 });
+		expect(allSparse.totalPages).toBe(4);
+		expect(allSparse.includedEndPage).toBe(4);
+		expect(allSparse.nextPage).toBeNull();
+		expect(allSparse.content).toContain("--- Page 4 ---");
+		expect(allSparse.metadata.length).toBeLessThanOrEqual(1600);
+		expect(allSparse.metadata).toContain("[metadata truncated]");
+
+		// Requesting blank page 2 skips cleanly to page 3 (no infinite loop nextPage=2)
+		const blankPage = slicePdfPages(sparseDoc, { startPage: 2, endPage: 2 });
+		expect(blankPage.content).toBe("");
+		expect(blankPage.includedEndPage).toBe(2);
+		expect(blankPage.nextPage).toBe(3);
+
+		// Stopping after page 1 jumps directly to page 3
+		const stopAfter1 = slicePdfPages(sparseDoc, { startPage: 1, endPage: 1 });
+		expect(stopAfter1.nextPage).toBe(3);
+
+		// 2. Heading-less giant PDF is virtually chunked into multiple pages
+		const headinglessText = Array.from(
+			{ length: 400 },
+			(_, idx) => `Paragraph ${idx + 1}: ${"content ".repeat(10)}`,
+		).join("\n\n");
+		const virtualDoc = parsePdfMarkdown(headinglessText);
+		expect(virtualDoc.pages.length).toBeGreaterThan(2);
+		const vPage1 = slicePdfPages(virtualDoc, { startPage: 1, endPage: 1 });
+		expect(vPage1.nextPage).toBe(2);
+		const vPage2 = slicePdfPages(virtualDoc, { startPage: 2, endPage: 2 });
+		expect(vPage2.content).toContain("--- Page 2 ---");
+
+		// 3. Oversized single page supports charOffset continuation without data loss
+		const giantPageDoc = parsePdfMarkdown(`### Page 1\n${"A".repeat(2500)}END_MARKER`);
+		const partA = slicePdfPages(giantPageDoc, { startPage: 1, maxChars: 1000 });
+		expect(partA.truncated).toBe(true);
+		expect(partA.nextPage).toBe(1);
+		expect(partA.nextCharOffset).toBeGreaterThan(500);
+		const partB = slicePdfPages(giantPageDoc, {
+			startPage: 1,
+			charOffset: partA.nextCharOffset,
+			maxChars: 3000,
+		});
+		expect(partB.truncated).toBe(false);
+		expect(partB.nextPage).toBeNull();
+		expect(partB.content).toContain("END_MARKER");
+
+		// 4. UTF-16 surrogate-safe truncation & control-char sanitization
+		const emojiStr = "🧪".repeat(10); // 20 UTF-16 code units
+		const clippedOdd = truncateUtf16Safe(emojiStr, 5);
+		expect(clippedOdd.length).toBe(4); // 2 complete emoji, no lone high surrogate
+		expect(clippedOdd).toBe("🧪🧪");
+		expect(sanitizeExtractedText("ok\x00\x07\x0b\x1f\x7f\t\n\r!")).toBe("ok\t\n\r!");
+
+		// 5. read_pdf rejects >10 MB PDFs cleanly (without Workers AI OOM)
+		const token = await obtainOAuthAccessToken();
+		const bigPdfRowSeq = await env.VAULT_DB.prepare(
+			`UPDATE sync_meta SET value = value + 1 WHERE key = 'last_seq' RETURNING value`,
+		).first<{ value: number }>();
+		await env.VAULT_DB.prepare(
+			`INSERT INTO files (path, sha256, size, content_type, version, seq, deleted, updated_at, updated_by)
+			 VALUES ('Slides/Over10MB.pdf', ?, ?, 'application/pdf', 1, ?, 0, ?, 'test')`,
+		)
+			.bind("e".repeat(64), 11 * 1024 * 1024, bigPdfRowSeq!.value, Date.now())
+			.run();
+		const overLimitPdf = await callMcp(token, {
+			id: 1001,
+			method: "tools/call",
+			params: { name: "read_pdf", arguments: { path: "Slides/Over10MB.pdf" } },
+		});
+		expect(overLimitPdf.result.isError).toBe(true);
+		expect(overLimitPdf.result.content[0].text).toContain("max 10 MB");
+		await env.VAULT_DB.prepare(`DELETE FROM files WHERE path = 'Slides/Over10MB.pdf'`).run();
+	});
+
+	it("hardens OAuth consent submit order/non-JS deny, http 308 redirect, metadata link, read-only mcp:read access, custom-domain browser Origin, and KV 429 resilience", async () => {
+		// 1. Plain http:// on non-loopback host returns 308 -> https:// instead of crashing with 500
+		const httpRes = await SELF.fetch("http://example.com/", { redirect: "manual" });
+		expect(httpRes.status).toBe(308);
+		expect(httpRes.headers.get("location")).toBe("https://example.com/");
+
+		// 2. Root endpoint advertises working RFC 9728 metadata URL (/.well-known/oauth-protected-resource/mcp)
+		const rootRes = await SELF.fetch("https://example.com/");
+		const rootJson = await rootRes.json<{ endpoints: { oauthMetadata: string } }>();
+		expect(rootJson.endpoints.oauthMetadata).toBe(
+			"https://example.com/.well-known/oauth-protected-resource/mcp",
+		);
+		const metaFromRoot = await SELF.fetch(rootJson.endpoints.oauthMetadata);
+		expect(metaFromRoot.status).toBe(200);
+
+		// 3. Consent page places #allow-btn BEFORE #deny-btn in DOM order (Enter submits approve),
+		//    and non-JS POST with decision_btn=deny & decision=approve properly denies with access_denied
+		const clientIp = "198.51.102.42";
+		const regRes = await SELF.fetch("https://example.com/oauth/register", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "CF-Connecting-IP": clientIp },
+			body: JSON.stringify({
+				client_name: "Consent Order Client",
+				redirect_uris: ["http://127.0.0.1:43215/callback"],
+				grant_types: ["authorization_code", "refresh_token"],
+				response_types: ["code"],
+				token_endpoint_auth_method: "none",
+			}),
+		});
+		expect(regRes.status).toBe(201);
+		const client = await regRes.json<{ client_id: string }>();
+		const challenge = await pkceChallenge("consent-order-pkce-verifier-0123456789abcdef012345");
+		const authUrl = new URL("https://example.com/authorize");
+		authUrl.searchParams.set("response_type", "code");
+		authUrl.searchParams.set("client_id", client.client_id);
+		authUrl.searchParams.set("redirect_uri", "http://127.0.0.1:43215/callback");
+		authUrl.searchParams.set("scope", "mcp:read mcp:write");
+		authUrl.searchParams.set("state", "st99");
+		authUrl.searchParams.set("code_challenge", challenge);
+		authUrl.searchParams.set("code_challenge_method", "S256");
+
+		const consentRes = await SELF.fetch(authUrl.toString(), {
+			headers: { "CF-Connecting-IP": clientIp },
+		});
+		const consentHtml = await consentRes.text();
+		const allowIdx = consentHtml.indexOf('id="allow-btn"');
+		const denyIdx = consentHtml.indexOf('id="deny-btn"');
+		expect(allowIdx).toBeGreaterThan(-1);
+		expect(denyIdx).toBeGreaterThan(allowIdx);
+
+		const handle = consentHtml.match(/name="handle"\s+value="([^"]+)"/)![1];
+		const cookie = extractSetCookie(consentRes);
+
+		// Simulate non-JS Deny button click: hidden decision=approve + button decision_btn=deny
+		const nonJsDenyRes = await SELF.fetch("https://example.com/authorize", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/x-www-form-urlencoded",
+				Cookie: cookie,
+				"CF-Connecting-IP": clientIp,
+			},
+			body: new URLSearchParams({
+				handle,
+				decision: "approve",
+				decision_btn: "deny",
+			}).toString(),
+			redirect: "manual",
+		});
+		expect(nonJsDenyRes.status).toBe(302);
+		const denyLoc = new URL(nonJsDenyRes.headers.get("location")!);
+		expect(denyLoc.searchParams.get("error")).toBe("access_denied");
+		expect(denyLoc.searchParams.get("state")).toBe("st99");
+
+		// Invalid non-form POST /authorize returns 400 HTML (not 500)
+		const badPost = await SELF.fetch("https://example.com/authorize", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "CF-Connecting-IP": clientIp },
+			body: "{}",
+		});
+		expect(badPost.status).toBe(400);
+
+		// 4. Read-only OAuth scope ["mcp:read"] works with 200 OK (no 403 lockout) and exposes only read tools
+		const readOnlyToken = await obtainOAuthAccessToken({ scopes: ["mcp:read"] });
+		const roToolsResp = await callMcp(readOnlyToken, {
+			id: 1010,
+			method: "tools/list",
+			params: {},
+		});
+		const roToolNames = (roToolsResp.result.tools as Array<{ name: string }>).map((t) => t.name);
+		expect(roToolNames).toContain("read_note");
+		expect(roToolNames).toContain("read_pdf");
+		expect(roToolNames).not.toContain("create_note");
+		expect(roToolNames).not.toContain("delete_note");
+
+		// 5. Custom-domain browser Origin header on POST /mcp returns 200 OK (not 403 Invalid Origin)
+		const browserOriginRes = await SELF.fetch("https://example.com/mcp", {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${readOnlyToken}`,
+				"Content-Type": "application/json",
+				Accept: "application/json, text/event-stream",
+				Origin: "https://claude.ai",
+			},
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1011, method: "tools/list", params: {} }),
+		});
+		expect(browserOriginRes.status).toBe(200);
+		expect(browserOriginRes.headers.get("access-control-allow-origin")).toBe("https://claude.ai");
+
+		// 6. Rate-limiter degrades gracefully when KV throws 429 Too Many Requests
+		const throwingKv = {
+			get: async () => null,
+			put: async () => {
+				throw new Error("KV PUT failed: 429 Too Many Requests");
+			},
+		} as unknown as KVNamespace;
+		const slot = await consumeRateLimitSlot(throwingKv, "oauth-register", "198.51.100.1", 20, 600);
+		expect(slot.blocked).toBe(false);
+		const fail = await recordAuthFailure(throwingKv, "sync", "198.51.100.1", 20, 60);
+		expect(fail.blocked).toBe(false);
+	});
+
+	it("fixes YAML frontmatter unindented lists, spaced keys, empty blocks, scalar quoting, CRLF patch_note, append/prepend expectedVersion, text-path write guards, and batch byte caps", async () => {
+		// 1. Frontmatter unit checks
+		const unindentedInput = "---\ntags:\n- medicine\n- cardio\ntitle: Heart\n---\nBody\n";
+		const updatedTitle = mergeFrontmatter(unindentedInput, { title: "Cardiac" });
+		expect(updatedTitle).toContain("tags:\n- medicine\n- cardio\ntitle: Cardiac\n---");
+		const updatedTags = mergeFrontmatter(unindentedInput, { tags: ["updated"] });
+		expect(updatedTags).not.toContain("- medicine");
+		expect(updatedTags).toContain("tags:\n  - updated\ntitle: Heart\n---");
+
+		const spacedKeyInput = "---\ncreated date: 2026-01-01\ntitle: A\n---\nBody\n";
+		const updatedSpaced = mergeFrontmatter(spacedKeyInput, { "created date": "2026-01-02" });
+		expect(updatedSpaced.match(/created date:/g)).toHaveLength(1);
+		expect(updatedSpaced).toContain('created date: "2026-01-02"');
+		const deletedSpaced = mergeFrontmatter(updatedSpaced, { "created date": null });
+		expect(deletedSpaced).not.toContain("created date");
+
+		const emptyFm = splitFrontmatter("---\n---\nBody\n");
+		expect(emptyFm.hasFrontmatter).toBe(true);
+		const mergedEmptyFm = mergeFrontmatter("---\n---\nBody\n", {
+			flag: "true",
+			code: "0123",
+			empty: "null",
+		});
+		expect(mergedEmptyFm.match(/^---$/gm)).toHaveLength(2);
+		expect(mergedEmptyFm).toContain('flag: "true"');
+		expect(mergedEmptyFm).toContain('code: "0123"');
+		expect(mergedEmptyFm).toContain('empty: "null"');
+		expect(() => mergeFrontmatter("Body", { "bad\nkey": "val" })).toThrow();
+
+		const token = await obtainOAuthAccessToken();
+
+		// 2. MCP text write/edit tools refuse non-text binary paths (.pdf / .png)
+		for (const toolCall of [
+			{ name: "create_note", arguments: { path: "Bad/File.pdf", content: "not a pdf" } },
+			{
+				name: "patch_note",
+				arguments: { path: "Assets/dot.png", oldText: "PNG", newText: "JPG" },
+			},
+			{ name: "append_note", arguments: { path: "Assets/dot.png", text: "corrupt" } },
+			{ name: "prepend_note", arguments: { path: "Assets/dot.png", text: "corrupt" } },
+			{
+				name: "update_frontmatter",
+				arguments: { path: "Assets/dot.png", set: { tag: "bad" } },
+			},
+		]) {
+			const res = await callMcp(token, {
+				id: 1020,
+				method: "tools/call",
+				params: toolCall,
+			});
+			expect(res.result.isError).toBe(true);
+			expect(res.result.content[0].text).toContain("non-text file");
+		}
+
+		// 3. CRLF multi-line patch_note works with LF oldText copied from sliced read_note and preserves CRLF
+		const putCrlf = await SELF.fetch(
+			"https://example.com/sync/file?path=Notes/WinCrlf.md&baseVersion=0",
+			{
+				method: "PUT",
+				headers: SYNC_HEADERS,
+				body: "Line 1\r\nLine 2\r\nLine 3\r\n",
+			},
+		);
+		expect(putCrlf.status).toBe(200);
+
+		const patchCrlf = await callMcp(token, {
+			id: 1021,
+			method: "tools/call",
+			params: {
+				name: "patch_note",
+				arguments: {
+					path: "Notes/WinCrlf.md",
+					oldText: "Line 1\nLine 2",
+					newText: "Line 1\nLine 2 Updated",
+					expectedVersion: 1,
+				},
+			},
+		});
+		expect(patchCrlf.result.isError).toBeUndefined();
+		const afterCrlfGet = await SELF.fetch("https://example.com/sync/file?path=Notes/WinCrlf.md", {
+			headers: SYNC_HEADERS,
+		});
+		expect(await afterCrlfGet.text()).toBe("Line 1\r\nLine 2 Updated\r\nLine 3\r\n");
+
+		// 4. append_note & prepend_note honor expectedVersion when note is deleted/missing (ConflictError instead of resurrecting)
+		const delCrlf = await SELF.fetch("https://example.com/sync/file?path=Notes/WinCrlf.md", {
+			method: "DELETE",
+			headers: SYNC_HEADERS,
+		});
+		expect(delCrlf.status).toBe(200);
+
+		const staleAppend = await callMcp(token, {
+			id: 1022,
+			method: "tools/call",
+			params: {
+				name: "append_note",
+				arguments: { path: "Notes/WinCrlf.md", text: "orphan", expectedVersion: 2 },
+			},
+		});
+		expect(staleAppend.result.isError).toBe(true);
+		expect(staleAppend.result.content[0].text).toContain("Conflict error");
+
+		const stalePrepend = await callMcp(token, {
+			id: 1023,
+			method: "tools/call",
+			params: {
+				name: "prepend_note",
+				arguments: { path: "Notes/WinCrlf.md", text: "orphan", expectedVersion: 2 },
+			},
+		});
+		expect(stalePrepend.result.isError).toBe(true);
+		expect(stalePrepend.result.content[0].text).toContain("Conflict error");
+
+		// 5. read_notes_batch enforces cumulative 12 MB byte budget
+		const bigA = await env.VAULT_DB.prepare(
+			`UPDATE sync_meta SET value = value + 1 WHERE key = 'last_seq' RETURNING value`,
+		).first<{ value: number }>();
+		await env.VAULT_BUCKET.put("objects/batch-cap-a", "A".repeat(1024));
+		await env.VAULT_DB.prepare(
+			`INSERT INTO files (path, sha256, size, content_type, version, seq, deleted, updated_at, updated_by, r2_key)
+			 VALUES ('Batch/Big1.md', ?, ?, 'text/markdown; charset=utf-8', 1, ?, 0, ?, 'test', 'objects/batch-cap-a')`,
+		)
+			.bind("1".repeat(64), 8 * 1024 * 1024, bigA!.value, Date.now())
+			.run();
+		const bigB = await env.VAULT_DB.prepare(
+			`UPDATE sync_meta SET value = value + 1 WHERE key = 'last_seq' RETURNING value`,
+		).first<{ value: number }>();
+		await env.VAULT_BUCKET.put("objects/batch-cap-b", "B".repeat(1024));
+		await env.VAULT_DB.prepare(
+			`INSERT INTO files (path, sha256, size, content_type, version, seq, deleted, updated_at, updated_by, r2_key)
+			 VALUES ('Batch/Big2.md', ?, ?, 'text/markdown; charset=utf-8', 1, ?, 0, ?, 'test', 'objects/batch-cap-b')`,
+		)
+			.bind("2".repeat(64), 8 * 1024 * 1024, bigB!.value, Date.now())
+			.run();
+
+		const batchCapResp = await callMcp(token, {
+			id: 1024,
+			method: "tools/call",
+			params: {
+				name: "read_notes_batch",
+				arguments: { paths: ["Batch/Big1.md", "Batch/Big2.md"] },
+			},
+		});
+		const batchCapItems = JSON.parse(batchCapResp.result.content[0].text) as Array<{
+			path: string;
+			content?: string;
+			error?: string;
+		}>;
+		expect(batchCapItems[0].content).toBeTruthy();
+		expect(batchCapItems[1].error).toContain("Batch read byte limit");
+		await env.VAULT_DB.prepare(
+			`DELETE FROM files WHERE path IN ('Batch/Big1.md', 'Batch/Big2.md')`,
+		).run();
+		await env.VAULT_BUCKET.delete(["objects/batch-cap-a", "objects/batch-cap-b"]);
+	});
+
+	it("hardens VaultService snapshots, /sync/files pagination, 30MB cap, ASCII header safety, R2 cache deltas, chunked revision pruning, Unicode search, stale multipart GC, and archive error resilience", async () => {
+		// 1. ASCII header safety for non-ASCII deviceId & JSON contentType
+		const cnDevice = sanitizeDeviceId("我的电脑");
+		expect(/^[\x20-\x7e]+$/.test(cnDevice)).toBe(true);
+		expect(cnDevice).not.toBe(sanitizeDeviceId("我的手机"));
+		const badCt = sanitizeContentType("text/plain; name=测试", "Notes/Test.md");
+		expect(badCt).toBe("text/markdown; charset=utf-8");
+
+		// 2. PUT /sync/file rejects >30 MB single-shot uploads via Content-Length with 413
+		const oversizePut = await SELF.fetch("https://example.com/sync/file?path=Big/SingleShot.bin", {
+			method: "PUT",
+			headers: { ...SYNC_HEADERS, "Content-Length": String(31 * 1024 * 1024) },
+			body: "x",
+		});
+		expect(oversizePut.status).toBe(413);
+
+		// 3. /sync/files pagination with cursor + hasMore + nextCursor
+		for (const p of ["PageTest/a.md", "PageTest/b.md", "PageTest/c.md"]) {
+			const r = await SELF.fetch(`https://example.com/sync/file?path=${p}&baseVersion=0`, {
+				method: "PUT",
+				headers: SYNC_HEADERS,
+				body: `body ${p}`,
+			});
+			expect(r.status).toBe(200);
+		}
+		const page1Res = await SELF.fetch("https://example.com/sync/files?prefix=PageTest&limit=2", {
+			headers: SYNC_HEADERS,
+		});
+		expect(page1Res.status).toBe(200);
+		const page1 = await page1Res.json<{
+			latestSeq: number;
+			files: Array<{ path: string }>;
+			hasMore: boolean;
+			nextCursor: string | null;
+		}>();
+		expect(page1.files.map((f) => f.path)).toEqual(["PageTest/a.md", "PageTest/b.md"]);
+		expect(page1.hasMore).toBe(true);
+		expect(page1.nextCursor).toBe("PageTest/b.md");
+
+		const page2Res = await SELF.fetch(
+			`https://example.com/sync/files?prefix=PageTest&limit=2&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+			{ headers: SYNC_HEADERS },
+		);
+		const page2 = await page2Res.json<{
+			files: Array<{ path: string }>;
+			hasMore: boolean;
+			nextCursor: string | null;
+		}>();
+		expect(page2.files.map((f) => f.path)).toEqual(["PageTest/c.md"]);
+		expect(page2.hasMore).toBe(false);
+		expect(page2.nextCursor).toBeNull();
+
+		// 4. Unicode case-insensitive search_notes ("Éclair" / "éclair" / "Über" / "über") & prefix="/"
+		const token = await obtainOAuthAccessToken();
+		await callMcp(token, {
+			id: 1030,
+			method: "tools/call",
+			params: {
+				name: "create_note",
+				arguments: {
+					path: "Unicode/Éclair.md",
+					content: "Über delicious pastry with Αλφα glaze.\n",
+				},
+			},
+		});
+		const uniContentSearch = await callMcp(token, {
+			id: 1031,
+			method: "tools/call",
+			params: { name: "search_notes", arguments: { query: "Über", prefix: "/" } },
+		});
+		const uniContentHits = JSON.parse(uniContentSearch.result.content[0].text) as Array<{
+			path: string;
+			matchType: string;
+		}>;
+		expect(uniContentHits.some((h) => h.path === "Unicode/Éclair.md")).toBe(true);
+
+		const uniPathSearch = await callMcp(token, {
+			id: 1032,
+			method: "tools/call",
+			params: { name: "search_notes", arguments: { query: "éclair", prefix: "/" } },
+		});
+		const uniPathHits = JSON.parse(uniPathSearch.result.content[0].text) as Array<{
+			path: string;
+			matchType: string;
+		}>;
+		expect(uniPathHits.some((h) => h.path === "Unicode/Éclair.md" && h.matchType === "path")).toBe(
+			true,
+		);
+
+		const rootFolders = await callMcp(token, {
+			id: 1033,
+			method: "tools/call",
+			params: { name: "list_folders", arguments: { prefix: "/" } },
+		});
+		expect(rootFolders.result.isError).toBeUndefined();
+
+		// 5. moveFile does NOT copy stale note_search_index entry when index version mismatches
+		const vault = new VaultService(env);
+		await vault.putFile({
+			path: "StaleMove/Src.md",
+			data: "fresh-token-v2",
+			updatedBy: "test-a",
+		});
+		await env.VAULT_DB.prepare(
+			`UPDATE note_search_index SET version = 999, content = 'stale-token-v999', content_lower = 'stale-token-v999' WHERE path = 'StaleMove/Src.md'`,
+		).run();
+		await vault.moveFile({
+			fromPath: "StaleMove/Src.md",
+			toPath: "StaleMove/Dst.md",
+			updatedBy: "test-a",
+		});
+		const afterStaleMove = await vault.searchNotes({ query: "fresh-token-v2" });
+		expect(afterStaleMove.some((r) => r.path === "StaleMove/Dst.md")).toBe(true);
+		const noStaleHit = await vault.searchNotes({ query: "stale-token-v999" });
+		expect(noStaleHit).toEqual([]);
+
+		// 6. R2 usage cache adjusts in-memory on writes without re-hitting /r2/metrics API
+		let metricsCalls = 0;
+		const origFetch = globalThis.fetch;
+		globalThis.fetch = async (input) => {
+			const u =
+				typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (u.includes("/r2/metrics")) {
+				metricsCalls++;
+				return new Response(
+					JSON.stringify({
+						success: true,
+						result: { standard: { published: { objects: 10, payloadSize: 1000 } } },
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			return origFetch(input);
+		};
+		try {
+			const u1 = await vault.getR2Usage({
+				accountId: "cache-test-acct",
+				apiToken: "fake-token",
+				forceRefresh: true,
+			});
+			expect(u1.usedBytes).toBe(1000);
+			expect(metricsCalls).toBe(1);
+			await vault.putFile({
+				path: "CacheDelta/Note.md",
+				data: "X".repeat(500),
+				updatedBy: "dev-a",
+			});
+			const u2 = await vault.getR2Usage({
+				accountId: "cache-test-acct",
+				apiToken: "fake-token",
+				forceRefresh: false,
+			});
+			expect(metricsCalls).toBe(1); // Cache stayed warm!
+			expect(u2.cached).toBe(true);
+			expect(u2.usedBytes).toBe(1500);
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+
+		// 7. Chunked pruneOldRevisions handles >100 stale revisions cleanly (D1 100-variable safe)
+		await vault.putFile({
+			path: "ManyRevs/Note.md",
+			data: "base",
+			updatedBy: "dev-a",
+		});
+		const insertRevStmts: D1PreparedStatement[] = [];
+		const now = Date.now();
+		for (let i = 1; i <= 115; i++) {
+			insertRevStmts.push(
+				env.VAULT_DB.prepare(
+					`INSERT INTO revisions (path, version, sha256, size, r2_key, reason, created_at, created_by)
+					 VALUES ('ManyRevs/Note.md', ?, ?, 10, ?, 'overwrite', ?, 'dev-old')`,
+				).bind(i, "a".repeat(64), `objects/fake-rev-${i}`, now - 1000 * (200 - i)),
+			);
+		}
+		for (let i = 0; i < insertRevStmts.length; i += 40) {
+			await env.VAULT_DB.batch(insertRevStmts.slice(i, i + 40));
+		}
+		await vault.putFile({
+			path: "ManyRevs/Note.md",
+			data: "trigger-prune",
+			updatedBy: "dev-b",
+		});
+		const remainingRevs = await vault.listRevisions("ManyRevs/Note.md", 100);
+		expect(remainingRevs).toHaveLength(30);
+
+		// 8. Idempotent /sync/multipart/abort & stale multipart_uploads GC
+		const dupAbort = await SELF.fetch("https://example.com/sync/multipart/abort", {
+			method: "POST",
+			headers: { ...SYNC_HEADERS, "Content-Type": "application/json" },
+			body: JSON.stringify({ path: "Nonexistent/File.bin", uploadId: "already-aborted-id" }),
+		});
+		expect(dupAbort.status).toBe(200);
+		expect((await dupAbort.json<{ aborted: boolean }>()).aborted).toBe(true);
+
+		await env.VAULT_DB.prepare(
+			`INSERT INTO multipart_uploads (upload_id, path, r2_key, created_at)
+			 VALUES ('stale-upload-1', 'Stale/File.bin', 'objects/stale-mp-1', ?)`,
+		)
+			.bind(Date.now() - 48 * 60 * 60 * 1000)
+			.run();
+		const cleaned = await vault.cleanupStaleMultipartUploads();
+		expect(cleaned).toBeGreaterThanOrEqual(1);
+		const staleRow = await env.VAULT_DB.prepare(
+			`SELECT 1 FROM multipart_uploads WHERE upload_id = 'stale-upload-1'`,
+		).first();
+		expect(staleRow).toBeNull();
+
+		// 9. Post-commit archivePreviousObject failure in putFile & deleteFile does not return 500 or skip search-index update
+		await vault.putFile({
+			path: "ArchiveErr/Note.md",
+			data: "v1-before-err",
+			updatedBy: "dev-a",
+		});
+		const spy = vault as unknown as {
+			archivePreviousObject: (...args: unknown[]) => Promise<boolean>;
+		};
+		const origArchive = spy.archivePreviousObject.bind(vault);
+		spy.archivePreviousObject = async () => {
+			throw new Error("Simulated archive failure");
+		};
+		try {
+			const written = await vault.putFile({
+				path: "ArchiveErr/Note.md",
+				data: "v2-after-archive-err",
+				baseVersion: 1,
+				updatedBy: "dev-b",
+			});
+			expect(written.meta.version).toBe(2);
+			const searchAfterErr = await vault.searchNotes({ query: "v2-after-archive-err" });
+			expect(searchAfterErr.some((r) => r.path === "ArchiveErr/Note.md")).toBe(true);
+
+			const deleted = await vault.deleteFile({
+				path: "ArchiveErr/Note.md",
+				baseVersion: 2,
+				updatedBy: "dev-b",
+			});
+			expect(deleted.alreadyDeleted).toBe(false);
+		} finally {
+			spy.archivePreviousObject = origArchive;
+		}
+	});
+
+	it("tests read_pdf forceRefresh, non-caching of empty AI outputs, and actionable Office/PDF AI error handling", async () => {
+		const vault = new VaultService(env);
+		const pdfBytes = new TextEncoder().encode("%PDF-1.4\n%Mock AI test PDF\n");
+		const { meta: pdfMeta } = await vault.putFile({
+			path: "Slides/AiMock.pdf",
+			data: pdfBytes,
+			contentType: "application/pdf",
+			updatedBy: "dev-a",
+		});
+		const docxBytes = new TextEncoder().encode("PK\x03\x04mock-ai-docx");
+		await vault.putFile({
+			path: "Docs/AiMock.docx",
+			data: docxBytes,
+			contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+			updatedBy: "dev-a",
+		});
+
+		const callDirectMcp = async (
+			mockAi: { toMarkdown: (input: unknown) => Promise<unknown> },
+			body: Record<string, unknown>,
+		) => {
+			const handler = createVaultMcpHandler(
+				{ ...env, AI: mockAi as unknown as Env["AI"] },
+				{ userId: "owner", scope: ["mcp:read", "mcp:write"], authMethod: "oauth" },
+			);
+			const req = new Request("https://example.com/mcp", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Accept: "application/json, text/event-stream",
+				},
+				body: JSON.stringify({ jsonrpc: "2.0", ...body }),
+			});
+			const res = await handler(req, env, {} as ExecutionContext);
+			expect(res.status).toBe(200);
+			const text = await res.text();
+			const ct = res.headers.get("content-type") ?? "";
+			if (ct.includes("text/event-stream")) {
+				const lines = text
+					.split("\n")
+					.filter((l) => l.startsWith("data:"))
+					.map((l) => l.slice(5).trim())
+					.filter(Boolean);
+				return JSON.parse(lines[lines.length - 1]);
+			}
+			return JSON.parse(text);
+		};
+
+		// 1. Empty AI output must NOT poison R2 cache
+		const emptyAi = {
+			toMarkdown: async () => ({ format: "markdown", data: "   \n  " }),
+		};
+		const emptyPdfRes = await callDirectMcp(emptyAi, {
+			id: 1101,
+			method: "tools/call",
+			params: { name: "read_pdf", arguments: { path: "Slides/AiMock.pdf" } },
+		});
+		expect(emptyPdfRes.result.isError).toBeUndefined();
+		expect(await env.VAULT_BUCKET.head(`_cache/pdf-md/${pdfMeta.sha256}.md`)).toBeNull();
+
+		// 2. Healthy AI output caches cleanly and forceRefresh=true re-extracts
+		let aiCalls = 0;
+		const goodAi = {
+			toMarkdown: async () => {
+				aiCalls++;
+				return {
+					format: "markdown",
+					data: `### Page 1\nExtracted run #${aiCalls} with enough valid text content.`,
+				};
+			},
+		};
+		const firstPdf = await callDirectMcp(goodAi, {
+			id: 1102,
+			method: "tools/call",
+			params: { name: "read_pdf", arguments: { path: "Slides/AiMock.pdf" } },
+		});
+		const firstPayload = JSON.parse(firstPdf.result.content[0].text);
+		expect(firstPayload.cached).toBe(false);
+		expect(firstPayload.content).toContain("Extracted run #1");
+		expect(aiCalls).toBe(1);
+
+		const secondPdf = await callDirectMcp(goodAi, {
+			id: 1103,
+			method: "tools/call",
+			params: { name: "read_pdf", arguments: { path: "Slides/AiMock.pdf" } },
+		});
+		expect(JSON.parse(secondPdf.result.content[0].text).cached).toBe(true);
+		expect(aiCalls).toBe(1);
+
+		const refreshedPdf = await callDirectMcp(goodAi, {
+			id: 1104,
+			method: "tools/call",
+			params: { name: "read_pdf", arguments: { path: "Slides/AiMock.pdf", forceRefresh: true } },
+		});
+		const refreshedPayload = JSON.parse(refreshedPdf.result.content[0].text);
+		expect(refreshedPayload.cached).toBe(false);
+		expect(refreshedPayload.content).toContain("Extracted run #2");
+		expect(aiCalls).toBe(2);
+
+		// 3. Office doc AI exception is caught and returns actionable error (not generic 500)
+		const encryptedAi = {
+			toMarkdown: async () => {
+				throw new Error("Document is password protected");
+			},
+		};
+		const docxErr = await callDirectMcp(encryptedAi, {
+			id: 1105,
+			method: "tools/call",
+			params: { name: "read_note", arguments: { path: "Docs/AiMock.docx" } },
+		});
+		expect(docxErr.result.isError).toBe(true);
+		expect(docxErr.result.content[0].text).toContain("password-protected");
 	});
 });

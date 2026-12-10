@@ -118,6 +118,8 @@ export interface SyncChangedFile {
 	path: string;
 }
 
+export type SyncLogLevel = "info" | "warn" | "error";
+
 export interface SyncStats {
 	pulled: number;
 	pushed: number;
@@ -127,6 +129,7 @@ export interface SyncStats {
 	deletedRemote: number;
 	conflicts: number;
 	skippedTooLarge: number;
+	quotaBlocked?: boolean;
 	errors: Array<{ path: string; message: string }>;
 	latestSeq: number;
 	changedFiles?: SyncChangedFile[];
@@ -147,9 +150,20 @@ const PROTECTED_SHORT_ALIAS_REGEX = /^(?:obsidi~\d+|trash~\d+|_versi~\d+)$/i;
 const MASS_DELETE_MIN_TRACKED = 10;
 const MASS_DELETE_RATIO_THRESHOLD = 0.5;
 
+function isQuotaExceededError(err: unknown): boolean {
+	if (!err || typeof err !== "object") return false;
+	const rec = err as { status?: unknown; name?: unknown };
+	return rec.status === 507 || rec.name === "QuotaExceededApiError";
+}
+
 class ConcurrentLocalEditError extends Error {
 	constructor(path: string) {
-		super(`Local file changed concurrently during sync of ${path}; deferring to next cycle`);
+		super(
+			tr(
+				`同步期间本地文件发生变更，延后至下一轮处理：${path}`,
+				`Local file changed concurrently during sync of ${path}; deferring to next cycle`,
+			),
+		);
 		this.name = "ConcurrentLocalEditError";
 	}
 }
@@ -299,11 +313,14 @@ export class SyncEngine {
 			configDir?: string;
 			pendingRenames?: Map<string, string>;
 			allowMassDelete?: boolean;
+			blockUploads?: boolean;
+			forcePullPaths?: ReadonlySet<string>;
 			maxFileSizeBytes?: number;
 			isAborted?: () => boolean;
+			onQuotaExceeded?: () => void;
 			onProgress?: (state: SyncState) => Promise<void> | void;
 			onStatus?: (event: SyncProgressEvent) => void;
-			onLog?: (msg: string) => void;
+			onLog?: (msg: string, level?: SyncLogLevel) => void;
 		},
 	) {}
 
@@ -320,8 +337,8 @@ export class SyncEngine {
 		return Boolean(this.options.isAborted?.());
 	}
 
-	private log(msg: string): void {
-		this.options.onLog?.(msg);
+	private log(msg: string, level: SyncLogLevel = "info"): void {
+		this.options.onLog?.(msg, level);
 	}
 
 	private emitStatus(
@@ -369,9 +386,16 @@ export class SyncEngine {
 		nextState: SyncState;
 		stats: SyncStats;
 		pullFailed: boolean;
+		uploadsBlocked?: boolean;
+		onQuotaBlocked?: () => void;
 		onSeqCommitted?: (seq: number) => void;
 	}): Promise<boolean> {
-		if (!isMergeableTextFile(input.path) || !this.transport.getRevisionText || input.baseVersion < 1) {
+		if (
+			input.uploadsBlocked ||
+			!isMergeableTextFile(input.path) ||
+			!this.transport.getRevisionText ||
+			input.baseVersion < 1
+		) {
 			return false;
 		}
 		const baseText = await this.transport.getRevisionText(input.path, input.baseVersion);
@@ -382,18 +406,33 @@ export class SyncEngine {
 			throw new ConcurrentLocalEditError(input.path);
 		}
 
-		const decoder = new TextDecoder();
-		const localText = decoder.decode(new Uint8Array(input.localBytes));
-		const remoteText = decoder.decode(new Uint8Array(input.remoteBytes));
+		const decoder = new TextDecoder("utf-8", { fatal: true });
+		let localText: string;
+		let remoteText: string;
+		try {
+			localText = decoder.decode(new Uint8Array(input.localBytes));
+			remoteText = decoder.decode(new Uint8Array(input.remoteBytes));
+		} catch {
+			return false;
+		}
 		const mergeResult = threeWayMerge(baseText, localText, remoteText);
 		if (mergeResult.hasConflict) return false;
 
 		const encoded = new TextEncoder().encode(mergeResult.merged);
 		const mergedBuf = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
 		const mergedSha = await sha256Hex(mergedBuf);
-		const putRes = await this.transport.putFile(input.path, mergedBuf, input.remoteVersion, {
-			sha256: mergedSha,
-		});
+		let putRes: PutFileResult;
+		try {
+			putRes = await this.transport.putFile(input.path, mergedBuf, input.remoteVersion, {
+				sha256: mergedSha,
+			});
+		} catch (err) {
+			if (isQuotaExceededError(err)) {
+				input.onQuotaBlocked?.();
+				return false;
+			}
+			throw err;
+		}
 		if (putRes.status !== "ok") {
 			return false;
 		}
@@ -411,6 +450,7 @@ export class SyncEngine {
 						`⚠ 合并期间本地文件变更，已保留副本：${conflictCopy}`,
 						`⚠ Local file changed during merge; conflict copy saved: ${conflictCopy}`,
 					),
+					"warn",
 				);
 			}
 		}
@@ -435,6 +475,7 @@ export class SyncEngine {
 				`⇄ 三方合并：${input.path} (v${putRes.file.version})`,
 				`⇄ 3-way merged: ${input.path} (v${putRes.file.version})`,
 			),
+			"info",
 		);
 		return true;
 	}
@@ -462,6 +503,26 @@ export class SyncEngine {
 			changedFiles: [],
 		};
 
+		let uploadsBlocked = Boolean(this.options.blockUploads);
+		let quotaNoticeLogged = false;
+		const markQuotaBlocked = (fromServer = false) => {
+			uploadsBlocked = true;
+			stats.quotaBlocked = true;
+			if (!quotaNoticeLogged) {
+				quotaNoticeLogged = true;
+				this.log(
+					tr(
+						"R2 额度已达保护上限：已暂停本次上传，仅执行云端拉取与删除同步。",
+						"R2 quota protection limit reached: uploads paused for this run (pulls and deletions still proceed).",
+					),
+					"warn",
+				);
+			}
+			if (fromServer) {
+				this.options.onQuotaExceeded?.();
+			}
+		};
+
 		this.emitStatus("connecting", 0, 0, stats);
 
 		// 1. Pull phase: consume incremental changes from D1 cursor.
@@ -474,12 +535,18 @@ export class SyncEngine {
 				return { nextState, stats };
 			}
 			const page = await this.transport.getChanges(cursor);
+			let pageMaxSeq = cursor;
 			for (const ch of page.changes) {
 				remoteChanges.set(ch.path, ch);
-				if (ch.seq > cursor) cursor = ch.seq;
+				if (ch.seq > pageMaxSeq) pageMaxSeq = ch.seq;
 			}
-			if (!page.hasMore) {
-				cursor = Math.max(cursor, page.latestSeq);
+			if (page.hasMore) {
+				if (page.changes.length === 0 || pageMaxSeq <= cursor) {
+					break;
+				}
+				cursor = pageMaxSeq;
+			} else {
+				cursor = Math.max(pageMaxSeq, page.latestSeq);
 			}
 			hasMore = page.hasMore;
 		}
@@ -579,6 +646,7 @@ export class SyncEngine {
 							`跳过超限远端文件 (${change.size} B)：${change.path}`,
 							`Skipped oversized remote file (${change.size} B): ${change.path}`,
 						),
+						"warn",
 					);
 					return;
 				}
@@ -623,6 +691,7 @@ export class SyncEngine {
 						this.recordChanged(stats, "conflict", conflictCopy);
 						this.log(
 							tr(`⚠ 冲突已保留副本：${conflictCopy}`, `⚠ Conflict copy saved: ${conflictCopy}`),
+							"warn",
 						);
 						return;
 					}
@@ -693,7 +762,8 @@ export class SyncEngine {
 					// Local file changed while downloading; fall through to 3-way merge or conflict copy.
 					const raceBytes = await this.vault.readBinary(change.path);
 					if (
-						await this.tryThreeWayMerge({
+						!this.options.forcePullPaths?.has(normalizeVaultRelPath(change.path)) &&
+						(await this.tryThreeWayMerge({
 							path: change.path,
 							localBytes: raceBytes,
 							expectedStat: nowStat,
@@ -703,7 +773,9 @@ export class SyncEngine {
 							nextState,
 							stats,
 							pullFailed,
-						})
+							uploadsBlocked,
+							onQuotaBlocked: () => markQuotaBlocked(true),
+						}))
 					) {
 						return;
 					}
@@ -729,6 +801,7 @@ export class SyncEngine {
 							`⚠ 下载期间本地变更冲突，已保留副本：${conflictCopy}`,
 							`⚠ Local edit conflict during download; conflict copy saved: ${conflictCopy}`,
 						),
+						"warn",
 					);
 					return;
 				}
@@ -752,6 +825,7 @@ export class SyncEngine {
 				}
 				if (
 					prev &&
+					!this.options.forcePullPaths?.has(normalizeVaultRelPath(change.path)) &&
 					(await this.tryThreeWayMerge({
 						path: change.path,
 						localBytes,
@@ -762,6 +836,8 @@ export class SyncEngine {
 						nextState,
 						stats,
 						pullFailed,
+						uploadsBlocked,
+						onQuotaBlocked: () => markQuotaBlocked(true),
 					}))
 				) {
 					return;
@@ -783,17 +859,17 @@ export class SyncEngine {
 				stats.conflicts++;
 				stats.pulled++;
 				this.recordChanged(stats, "conflict", conflictCopy);
-				this.log(tr(`⚠ 冲突已保留副本：${conflictCopy}`, `⚠ Conflict copy saved: ${conflictCopy}`));
+				this.log(tr(`⚠ 冲突已保留副本：${conflictCopy}`, `⚠ Conflict copy saved: ${conflictCopy}`), "warn");
 			} catch (err) {
 				pullFailed = true;
 				const msg = err instanceof Error ? err.message : String(err);
 				if (err instanceof ConcurrentLocalEditError) {
 					deferredPaths.add(change.path);
-					this.log(msg);
+					this.log(msg, "warn");
 					return;
 				}
 				stats.errors.push({ path: change.path, message: msg });
-				this.log(tr(`拉取失败 ${change.path}: ${msg}`, `Pull failed for ${change.path}: ${msg}`));
+				this.log(tr(`拉取失败 ${change.path}: ${msg}`, `Pull failed for ${change.path}: ${msg}`), "error");
 			}
 		};
 
@@ -829,7 +905,10 @@ export class SyncEngine {
 		if (!pullFailed && !this.isAborted()) {
 			nextState.lastSeq = cursor;
 		}
-		await this.checkpoint(nextState);
+		const pullMutated = remoteChanges.size > 0 || nextState.lastSeq !== state.lastSeq;
+		if (pullMutated) {
+			await this.checkpoint(nextState);
+		}
 		if (this.isAborted() || (this.options.mode === "pull-only" && deferredPaths.size === 0)) {
 			stats.latestSeq = nextState.lastSeq;
 			if (!this.isAborted()) {
@@ -865,7 +944,7 @@ export class SyncEngine {
 		const movedLocalTargets = new Set<string>();
 		const precomputedHashes = new Map<string, string>();
 		const precomputedBytes = new Map<string, ArrayBuffer>();
-		if (this.transport.moveFile) {
+		if (this.transport.moveFile && !uploadsBlocked) {
 			const deletedSet = new Set(
 				Object.keys(nextState.syncedFiles).filter(
 					(trackedPath) =>
@@ -962,8 +1041,16 @@ export class SyncEngine {
 						};
 						stats.moved++;
 						this.recordChanged(stats, "move", entry.path);
-						if (!pullFailed && moveRes.to.seq === nextState.lastSeq + 1) {
-							nextState.lastSeq = moveRes.to.seq;
+						if (!pullFailed) {
+							if (
+								moveRes.from &&
+								moveRes.from.seq === nextState.lastSeq + 1 &&
+								moveRes.to.seq === nextState.lastSeq + 2
+							) {
+								nextState.lastSeq = moveRes.to.seq;
+							} else if (moveRes.to.seq === nextState.lastSeq + 1) {
+								nextState.lastSeq = moveRes.to.seq;
+							}
 						}
 						this.log(
 							tr(
@@ -973,14 +1060,22 @@ export class SyncEngine {
 						);
 					}
 				} catch (err) {
+					if (isQuotaExceededError(err)) {
+						markQuotaBlocked(true);
+						break;
+					}
 					const msg = err instanceof Error ? err.message : String(err);
 					this.log(
 						tr(
 							`移动降级为普通同步 (${fromPath} → ${entry.path})：${msg}`,
 							`Move fell back to standard sync (${fromPath} -> ${entry.path}): ${msg}`,
 						),
+						"warn",
 					);
 				}
+			}
+			if (stats.moved > 0) {
+				await this.checkpoint(nextState);
 			}
 		}
 
@@ -1033,12 +1128,16 @@ export class SyncEngine {
 							`删除冲突 (${trackedPath})，将在下次同步协调`,
 							`Delete conflict on ${trackedPath}; will reconcile next sync`,
 						),
+						"warn",
 					);
 				}
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
 				stats.errors.push({ path: trackedPath, message: msg });
-				this.log(tr(`删除失败 ${trackedPath}: ${msg}`, `Delete failed for ${trackedPath}: ${msg}`));
+				this.log(
+					tr(`删除失败 ${trackedPath}: ${msg}`, `Delete failed for ${trackedPath}: ${msg}`),
+					"error",
+				);
 			}
 		}
 
@@ -1073,6 +1172,7 @@ export class SyncEngine {
 			}
 		};
 
+		let mtimeBackfilled = false;
 		const processPushEntry = async (
 			entry: LocalFileEntry,
 			waitBeforePut?: Promise<void>,
@@ -1088,7 +1188,13 @@ export class SyncEngine {
 
 				if (maxFileSizeBytes > 0 && entry.size !== undefined && entry.size > maxFileSizeBytes) {
 					stats.skippedTooLarge++;
-					this.log(`Skipped oversized local file (${entry.size} bytes): ${localPath}`);
+					this.log(
+						tr(
+							`跳过超限本地文件 (${entry.size} B)：${localPath}`,
+							`Skipped oversized local file (${entry.size} bytes): ${localPath}`,
+						),
+						"warn",
+					);
 					return;
 				}
 
@@ -1105,20 +1211,32 @@ export class SyncEngine {
 					return;
 				}
 
+				if (uploadsBlocked && !prev) {
+					markQuotaBlocked(false);
+					return;
+				}
+
 				const preReadStat = await this.getLocalStat(localPath);
 				const bytes = precomputedBytes.get(localPath) ?? (await this.vault.readBinary(localPath));
 				precomputedBytes.delete(localPath);
 				if (maxFileSizeBytes > 0 && bytes.byteLength > maxFileSizeBytes) {
 					stats.skippedTooLarge++;
-					this.log(`Skipped oversized local file (${bytes.byteLength} bytes): ${localPath}`);
+					this.log(
+						tr(
+							`跳过超限本地文件 (${bytes.byteLength} B)：${localPath}`,
+							`Skipped oversized local file (${bytes.byteLength} bytes): ${localPath}`,
+						),
+						"warn",
+					);
 					return;
 				}
 
 				const localHash = precomputedHashes.get(localPath) ?? (await sha256Hex(bytes));
 
 				if (prev && localHash === prev.sha256) {
-					if (entry.mtime !== undefined) {
+					if (entry.mtime !== undefined && prev.localMtime !== entry.mtime) {
 						prev.localMtime = entry.mtime;
+						mtimeBackfilled = true;
 					}
 					return;
 				}
@@ -1128,6 +1246,10 @@ export class SyncEngine {
 					await waitBeforePut;
 				}
 				if (this.isAborted()) {
+					return;
+				}
+				if (uploadsBlocked) {
+					markQuotaBlocked(false);
 					return;
 				}
 
@@ -1165,6 +1287,17 @@ export class SyncEngine {
 						return;
 					}
 					if (putRes.current && putRes.current.deleted === 0) {
+						if (putRes.current.sha256.toLowerCase() === localHash.toLowerCase()) {
+							nextState.syncedFiles[localPath] = {
+								sha256: putRes.current.sha256,
+								version: putRes.current.version,
+								size: putRes.current.size,
+								...(entry.mtime !== undefined ? { localMtime: entry.mtime } : {}),
+							};
+							advanceLastSeq(putRes.current.seq);
+							await maybeCheckpoint();
+							return;
+						}
 						const expectedSize = putRes.current.size;
 						const remoteData = await this.transport.downloadFile(localPath, {
 							expectedSize,
@@ -1186,7 +1319,13 @@ export class SyncEngine {
 						}
 						const nowStat = await this.getLocalStat(localPath);
 						if (hasStatChanged(preReadStat, nowStat)) {
-							this.log(`Local file modified during push conflict on ${localPath}; retrying next cycle`);
+							this.log(
+								tr(
+									`上传冲突处理期间本地文件变更，将在下一轮重试：${localPath}`,
+									`Local file modified during push conflict on ${localPath}; retrying next cycle`,
+								),
+								"warn",
+							);
 							return;
 						}
 						if (
@@ -1201,6 +1340,8 @@ export class SyncEngine {
 								nextState,
 								stats,
 								pullFailed,
+								uploadsBlocked,
+								onQuotaBlocked: () => markQuotaBlocked(true),
 								onSeqCommitted: advanceLastSeq,
 							}))
 						) {
@@ -1209,7 +1350,13 @@ export class SyncEngine {
 						}
 						const confirmStat = await this.getLocalStat(localPath);
 						if (hasStatChanged(preReadStat, confirmStat)) {
-							this.log(`Local file modified during push conflict on ${localPath}; retrying next cycle`);
+							this.log(
+								tr(
+									`上传冲突处理期间本地文件变更，将在下一轮重试：${localPath}`,
+									`Local file modified during push conflict on ${localPath}; retrying next cycle`,
+								),
+								"warn",
+							);
 							return;
 						}
 						const conflictCopy = buildConflictPath(localPath, this.options.deviceId);
@@ -1224,11 +1371,20 @@ export class SyncEngine {
 						};
 						stats.conflicts++;
 						this.recordChanged(stats, "conflict", conflictCopy);
-						this.log(tr(`⚠ 上传冲突已保留副本：${conflictCopy}`, `⚠ Conflict copy saved: ${conflictCopy}`));
+						this.log(
+							tr(`⚠ 上传冲突已保留副本：${conflictCopy}`, `⚠ Conflict copy saved: ${conflictCopy}`),
+							"warn",
+						);
 					} else {
 						const nowStat = await this.getLocalStat(localPath);
 						if (hasStatChanged(preReadStat, nowStat)) {
-							this.log(`Local file modified during push conflict on ${localPath}; retrying next cycle`);
+							this.log(
+								tr(
+									`上传冲突处理期间本地文件变更，将在下一轮重试：${localPath}`,
+									`Local file modified during push conflict on ${localPath}; retrying next cycle`,
+								),
+								"warn",
+							);
 							return;
 						}
 						const conflictCopy = buildConflictPath(localPath, this.options.deviceId);
@@ -1237,7 +1393,10 @@ export class SyncEngine {
 						delete nextState.syncedFiles[localPath];
 						stats.conflicts++;
 						this.recordChanged(stats, "conflict", conflictCopy);
-						this.log(tr(`⚠ 上传冲突已保留副本：${conflictCopy}`, `⚠ Conflict copy saved: ${conflictCopy}`));
+						this.log(
+							tr(`⚠ 上传冲突已保留副本：${conflictCopy}`, `⚠ Conflict copy saved: ${conflictCopy}`),
+							"warn",
+						);
 					}
 				}
 
@@ -1245,11 +1404,23 @@ export class SyncEngine {
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
 				if (err instanceof ConcurrentLocalEditError) {
-					this.log(msg);
+					this.log(msg, "warn");
+					return;
+				}
+				if (isQuotaExceededError(err)) {
+					markQuotaBlocked(true);
+					stats.errors.push({ path: localPath, message: msg });
+					this.log(
+						tr(`上传受额度限制中止 ${localPath}: ${msg}`, `Upload blocked by R2 quota for ${localPath}: ${msg}`),
+						"error",
+					);
 					return;
 				}
 				stats.errors.push({ path: localPath, message: msg });
-				this.log(tr(`上传失败 ${localPath}: ${msg}`, `Upload failed for ${localPath}: ${msg}`));
+				this.log(
+					tr(`上传失败 ${localPath}: ${msg}`, `Upload failed for ${localPath}: ${msg}`),
+					"error",
+				);
 			} finally {
 				markPutDispatched?.();
 			}
@@ -1292,7 +1463,20 @@ export class SyncEngine {
 		}
 		await checkpointChain;
 
-		await this.checkpoint(nextState);
+		const hasStateMutation =
+			pullMutated ||
+			mtimeBackfilled ||
+			nextState.lastSeq !== state.lastSeq ||
+			stats.pushed > 0 ||
+			stats.moved > 0 ||
+			stats.merged > 0 ||
+			stats.deletedLocal > 0 ||
+			stats.deletedRemote > 0 ||
+			stats.pulled > 0 ||
+			stats.conflicts > 0;
+		if (hasStateMutation) {
+			await this.checkpoint(nextState);
+		}
 		stats.latestSeq = nextState.lastSeq;
 		if (!this.isAborted()) {
 			this.emitStatus("done", pushTotal, pushTotal, stats);

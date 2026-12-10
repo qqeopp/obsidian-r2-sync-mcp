@@ -2,7 +2,7 @@ import { OAuthProvider, type OAuthHelpers } from "@cloudflare/workers-oauth-prov
 import { Hono } from "hono";
 import { getClientIp } from "./auth/crypto.ts";
 import { handleOAuthAuthorize, SUPPORTED_MCP_SCOPES } from "./auth/oauth.ts";
-import { checkRateLimit, recordAuthFailure } from "./auth/rate-limit.ts";
+import { consumeRateLimitSlot } from "./auth/rate-limit.ts";
 import { createVaultMcpHandler, type McpAuthProps } from "./mcp/server.ts";
 import { createSyncRouter } from "./sync/routes.ts";
 
@@ -13,6 +13,16 @@ type EnvWithOAuth = Env & { OAUTH_PROVIDER?: OAuthHelpers };
 const MAX_PROVIDER_CACHE_SIZE = 32;
 const OAUTH_REGISTER_MAX_REQUESTS = 20;
 const OAUTH_REGISTER_WINDOW_SECONDS = 600;
+const REFRESH_TOKEN_IDLE_TTL_SECONDS = 30 * 24 * 60 * 60;
+
+function isLoopbackHost(hostname: string): boolean {
+	return (
+		hostname === "localhost" ||
+		hostname === "127.0.0.1" ||
+		hostname === "::1" ||
+		hostname === "[::1]"
+	);
+}
 
 const app = new Hono<{ Bindings: EnvWithOAuth }>();
 
@@ -42,7 +52,7 @@ app.get("/", (c) => {
 		endpoints: {
 			mcp: `${origin}/mcp`,
 			sync: `${origin}/sync`,
-			oauthMetadata: `${origin}/.well-known/oauth-protected-resource`,
+			oauthMetadata: `${origin}/.well-known/oauth-protected-resource/mcp`,
 		},
 	});
 });
@@ -86,7 +96,10 @@ function getOAuthProvider(resourceUrl: string): OAuthProvider<EnvWithOAuth> {
 		authorizeEndpoint: "/authorize",
 		tokenEndpoint: "/oauth/token",
 		clientRegistrationEndpoint: "/oauth/register",
+		refreshTokenIdleTTL: REFRESH_TOKEN_IDLE_TTL_SECONDS,
 		scopesSupported: [...SUPPORTED_MCP_SCOPES],
+		// Advertised in RFC 9728 metadata & 401 challenges (not enforced by OAuthProvider;
+		// per-tool mcp:read / mcp:write access is enforced in createVaultMcpHandler).
 		requiredScopes: ["mcp:read", "mcp:write"],
 		// Disable CIMD so clients like ChatGPT use Dynamic Client Registration (/oauth/register)
 		// instead of requiring the Worker to fetch https://chatgpt.com/oauth/client.json (which returns HTTP 403 to Workers).
@@ -110,15 +123,30 @@ function getOAuthProvider(resourceUrl: string): OAuthProvider<EnvWithOAuth> {
 export default {
 	async fetch(request: Request, env: EnvWithOAuth, ctx: ExecutionContext): Promise<Response> {
 		const url = new URL(request.url);
+		if (url.protocol === "http:" && !isLoopbackHost(url.hostname)) {
+			const httpsUrl = `https://${url.host}${url.pathname}${url.search}`;
+			return new Response(null, {
+				status: 308,
+				headers: {
+					Location: httpsUrl,
+					"Cache-Control": "no-store",
+					"X-Content-Type-Options": "nosniff",
+					"Referrer-Policy": "no-referrer",
+					"X-Frame-Options": "DENY",
+				},
+			});
+		}
+
 		if (url.pathname.replace(/\/+$/, "") === "/oauth/register" && request.method === "POST") {
 			const clientIp = getClientIp(request);
-			const preCheck = await checkRateLimit(
+			const limitRes = await consumeRateLimitSlot(
 				env.OAUTH_KV,
 				"oauth-register",
 				clientIp,
 				OAUTH_REGISTER_MAX_REQUESTS,
+				OAUTH_REGISTER_WINDOW_SECONDS,
 			);
-			if (preCheck.blocked) {
+			if (limitRes.blocked) {
 				return new Response(
 					JSON.stringify({
 						error: "too_many_requests",
@@ -128,22 +156,20 @@ export default {
 						status: 429,
 						headers: {
 							"Content-Type": "application/json",
-							"Retry-After": String(preCheck.retryAfterSeconds),
+							"Retry-After": String(limitRes.retryAfterSeconds),
 							"Cache-Control": "no-store",
 						},
 					},
 				);
 			}
-			await recordAuthFailure(
-				env.OAUTH_KV,
-				"oauth-register",
-				clientIp,
-				OAUTH_REGISTER_MAX_REQUESTS,
-				OAUTH_REGISTER_WINDOW_SECONDS,
-			);
 		}
+
 		const configuredResource = env.MCP_RESOURCE_URL?.trim();
-		const resourceUrl = configuredResource || `${url.origin}/mcp`;
+		const fallbackOrigin =
+			url.protocol === "http:" && !isLoopbackHost(url.hostname)
+				? `https://${url.host}`
+				: url.origin;
+		const resourceUrl = configuredResource || `${fallbackOrigin}/mcp`;
 		return getOAuthProvider(resourceUrl).fetch(request, env, ctx);
 	},
 } satisfies ExportedHandler<EnvWithOAuth>;

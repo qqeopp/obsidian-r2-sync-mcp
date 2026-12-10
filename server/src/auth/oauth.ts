@@ -215,6 +215,7 @@ function renderConsentPage({
 					}
 					.actions {
 						display: flex;
+						flex-direction: row-reverse;
 						gap: 10px;
 						margin-top: 18px;
 					}
@@ -351,6 +352,16 @@ function renderConsentPage({
 						</div>
 						<div class="actions">
 							<button
+								class="action-btn allow"
+								id="allow-btn"
+								type="submit"
+								name="decision_btn"
+								value="approve"
+							>
+								<span class="spinner" aria-hidden="true"></span>
+								<span class="btn-label">验证并授权</span>
+							</button>
+							<button
 								class="action-btn deny"
 								id="deny-btn"
 								type="submit"
@@ -360,16 +371,6 @@ function renderConsentPage({
 							>
 								<span class="spinner" aria-hidden="true"></span>
 								<span class="btn-label">拒绝</span>
-							</button>
-							<button
-								class="action-btn allow"
-								id="allow-btn"
-								type="submit"
-								name="decision_btn"
-								value="approve"
-							>
-								<span class="spinner" aria-hidden="true"></span>
-								<span class="btn-label">验证并授权</span>
 							</button>
 						</div>
 						<div class="status-banner" id="submit-status" role="status" aria-live="polite">
@@ -433,6 +434,11 @@ function renderConsentPage({
 								if (submitted) {
 									e.preventDefault();
 									return;
+								}
+								if (e.submitter === denyBtn) {
+									decisionInput.value = "deny";
+								} else if (e.submitter === allowBtn || !e.submitter) {
+									decisionInput.value = "approve";
 								}
 								submitted = true;
 								var isDeny = decisionInput.value === "deny";
@@ -574,9 +580,18 @@ export async function handleOAuthAuthorize(
 		}
 
 		if (request.method === "POST") {
-			const form = await request.formData();
+			let form: FormData;
+			try {
+				form = await request.formData();
+			} catch {
+				const nonce = generateNonce();
+				return new Response(await renderErrorPage("Invalid form submission", nonce), {
+					status: 400,
+					headers: buildHtmlHeaders(undefined, nonce, false),
+				});
+			}
 			const handle = getFormString(form, "handle");
-			const decision = getFormString(form, "decision");
+			const decision = getFormString(form, "decision_btn") || getFormString(form, "decision");
 
 			if (!handle) {
 				const nonce = generateNonce();

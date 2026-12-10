@@ -1,6 +1,14 @@
 import { sanitizeDeviceId, toWebSocketBaseUrl } from "./format";
+import { tr } from "./i18n";
 
 export type RealtimeState = "disconnected" | "connecting" | "connected";
+
+export interface RealtimeStateMeta {
+	code?: number;
+	wasClean?: boolean;
+	reconnected?: boolean;
+	reason?: string;
+}
 
 export interface RealtimeRemoteEvent {
 	seq: number;
@@ -9,7 +17,9 @@ export interface RealtimeRemoteEvent {
 	actor: string;
 }
 
-const HEARTBEAT_INTERVAL_MS = 45_000;
+export const HEARTBEAT_INTERVAL_MS = 25_000;
+export const PONG_TIMEOUT_MS = 10_000;
+export const CONNECT_TIMEOUT_MS = 15_000;
 const INITIAL_RECONNECT_MS = 2000;
 const MAX_RECONNECT_MS = 30_000;
 const EVENT_COALESCE_MS = 60;
@@ -18,10 +28,13 @@ export class RealtimeSyncClient {
 	private ws: WebSocket | null = null;
 	private state: RealtimeState = "disconnected";
 	private stopped = true;
+	private hasConnectedOnce = false;
 	private backoffMs = INITIAL_RECONNECT_MS;
 	private connectSeq = 0;
 	private connectingPromise = false;
 	private heartbeatTimer: number | null = null;
+	private connectTimer: number | null = null;
+	private pongTimer: number | null = null;
 	private reconnectTimer: number | null = null;
 	private coalesceTimer: number | null = null;
 	private pendingEvent: RealtimeRemoteEvent | null = null;
@@ -32,8 +45,8 @@ export class RealtimeSyncClient {
 			getTicket: () => Promise<string>;
 			getLastSeq: () => number;
 			onRemoteChange: (event: RealtimeRemoteEvent) => void;
-			onStateChange?: (state: RealtimeState) => void;
-			onLog?: (msg: string) => void;
+			onStateChange?: (state: RealtimeState, meta?: RealtimeStateMeta) => void;
+			onLog?: (msg: string, level?: "info" | "warn" | "error") => void;
 		},
 	) {}
 
@@ -41,10 +54,24 @@ export class RealtimeSyncClient {
 		return this.state;
 	}
 
-	private setState(next: RealtimeState): void {
+	private setState(next: RealtimeState, meta?: RealtimeStateMeta): void {
 		if (this.state === next) return;
 		this.state = next;
-		this.options.onStateChange?.(next);
+		this.options.onStateChange?.(next, meta);
+	}
+
+	private clearPongTimer(): void {
+		if (this.pongTimer !== null) {
+			window.clearTimeout(this.pongTimer);
+			this.pongTimer = null;
+		}
+	}
+
+	private clearConnectTimer(): void {
+		if (this.connectTimer !== null) {
+			window.clearTimeout(this.connectTimer);
+			this.connectTimer = null;
+		}
 	}
 
 	private clearTimers(): void {
@@ -52,6 +79,8 @@ export class RealtimeSyncClient {
 			window.clearInterval(this.heartbeatTimer);
 			this.heartbeatTimer = null;
 		}
+		this.clearConnectTimer();
+		this.clearPongTimer();
 		if (this.reconnectTimer !== null) {
 			window.clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;
@@ -60,6 +89,41 @@ export class RealtimeSyncClient {
 			window.clearTimeout(this.coalesceTimer);
 			this.coalesceTimer = null;
 		}
+	}
+
+	private forceCloseAndReconnect(socket: WebSocket, code: number, reason: string): void {
+		if (this.ws !== socket) return;
+		this.ws = null;
+		this.clearTimers();
+		try {
+			socket.close(code, reason);
+		} catch {
+			// Ignore close error on broken socket
+		}
+		this.setState("disconnected", { code, wasClean: false, reason });
+		if (!this.stopped) {
+			this.scheduleReconnect();
+		}
+	}
+
+	private sendPing(socket: WebSocket): boolean {
+		if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) {
+			return false;
+		}
+		try {
+			socket.send("ping");
+		} catch {
+			this.forceCloseAndReconnect(socket, 4000, "Ping send failed");
+			return false;
+		}
+		if (this.pongTimer === null) {
+			this.pongTimer = window.setTimeout(() => {
+				this.pongTimer = null;
+				if (this.ws !== socket || this.stopped) return;
+				this.forceCloseAndReconnect(socket, 4000, "Pong timeout");
+			}, PONG_TIMEOUT_MS);
+		}
+		return true;
 	}
 
 	connect(): void {
@@ -78,8 +142,10 @@ export class RealtimeSyncClient {
 		try {
 			toWebSocketBaseUrl(cfg.serverUrl);
 		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
 			this.options.onLog?.(
-				`Realtime WebSocket blocked: ${err instanceof Error ? err.message : String(err)}`,
+				tr(`已阻止实时 WebSocket 连接：${msg}`, `Realtime WebSocket blocked: ${msg}`),
+				"warn",
 			);
 			this.disconnect();
 			return;
@@ -103,8 +169,10 @@ export class RealtimeSyncClient {
 		} catch (err) {
 			this.connectingPromise = false;
 			if (this.stopped || attemptSeq !== this.connectSeq) return;
+			const msg = err instanceof Error ? err.message : String(err);
 			this.options.onLog?.(
-				`Realtime WS ticket error: ${err instanceof Error ? err.message : String(err)}`,
+				tr(`获取实时 WS 票据失败：${msg}`, `Realtime WS ticket error: ${msg}`),
+				"warn",
 			);
 			this.setState("disconnected");
 			this.scheduleReconnect();
@@ -119,8 +187,10 @@ export class RealtimeSyncClient {
 		try {
 			wsBase = toWebSocketBaseUrl(latestCfg.serverUrl);
 		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
 			this.options.onLog?.(
-				`Realtime WebSocket blocked: ${err instanceof Error ? err.message : String(err)}`,
+				tr(`已阻止实时 WebSocket 连接：${msg}`, `Realtime WebSocket blocked: ${msg}`),
+				"warn",
 			);
 			this.setState("disconnected");
 			return;
@@ -132,8 +202,10 @@ export class RealtimeSyncClient {
 		try {
 			socket = new WebSocket(wsUrl);
 		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
 			this.options.onLog?.(
-				`Realtime WebSocket init error: ${err instanceof Error ? err.message : String(err)}`,
+				tr(`实时 WebSocket 初始化失败：${msg}`, `Realtime WebSocket init error: ${msg}`),
+				"warn",
 			);
 			this.setState("disconnected");
 			this.scheduleReconnect();
@@ -141,26 +213,38 @@ export class RealtimeSyncClient {
 		}
 
 		this.ws = socket;
+		this.connectTimer = window.setTimeout(() => {
+			this.connectTimer = null;
+			if (this.ws !== socket || this.stopped) return;
+			if (socket.readyState === WebSocket.CONNECTING) {
+				this.options.onLog?.(
+					tr("[实时通道] WebSocket 连接握手超时，正在重连...", "[Realtime] WebSocket connect handshake timed out; reconnecting..."),
+					"warn",
+				);
+				this.forceCloseAndReconnect(socket, 4001, "Connect timeout");
+			}
+		}, CONNECT_TIMEOUT_MS);
 
 		socket.addEventListener("open", () => {
 			if (this.ws !== socket || this.stopped) {
 				socket.close();
 				return;
 			}
+			this.clearConnectTimer();
+			const reconnected = this.hasConnectedOnce;
+			this.hasConnectedOnce = true;
 			this.backoffMs = INITIAL_RECONNECT_MS;
-			this.setState("connected");
+			this.setState("connected", { reconnected });
 			this.heartbeatTimer = window.setInterval(() => {
-				if (socket.readyState === WebSocket.OPEN) {
-					try {
-						socket.send("ping");
-					} catch {
-						// Ignore send error; close event will handle reconnect
-					}
+				if (this.ws === socket && !this.stopped) {
+					this.sendPing(socket);
 				}
 			}, HEARTBEAT_INTERVAL_MS);
 		});
 
 		socket.addEventListener("message", (ev) => {
+			if (this.ws !== socket) return;
+			this.clearPongTimer();
 			if (typeof ev.data !== "string" || ev.data === "pong") return;
 			try {
 				const parsed = JSON.parse(ev.data) as {
@@ -197,19 +281,22 @@ export class RealtimeSyncClient {
 			}
 		});
 
-		socket.addEventListener("close", () => {
+		socket.addEventListener("close", (ev) => {
 			if (this.ws !== socket) return;
 			this.ws = null;
 			this.clearTimers();
-			this.setState("disconnected");
+			this.setState("disconnected", {
+				code: typeof ev.code === "number" ? ev.code : undefined,
+				wasClean: typeof ev.wasClean === "boolean" ? ev.wasClean : undefined,
+				reason: typeof ev.reason === "string" && ev.reason ? ev.reason : undefined,
+			});
 			if (!this.stopped) {
 				this.scheduleReconnect();
 			}
 		});
 
 		socket.addEventListener("error", () => {
-			if (this.ws !== socket) return;
-			this.setState("disconnected");
+			// Close event always follows error and carries the close code; avoid swallowing it here.
 		});
 	}
 
@@ -229,24 +316,27 @@ export class RealtimeSyncClient {
 		if (this.stopped) return;
 		this.backoffMs = INITIAL_RECONNECT_MS;
 		if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-			try {
-				this.ws.send("ping");
+			if (this.sendPing(this.ws)) {
 				return;
-			} catch {
-				// Fall through to reconnect
 			}
 		}
 		if (this.reconnectTimer !== null) {
 			window.clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;
 		}
-		if (this.state === "disconnected") {
+		if (
+			!this.connectingPromise &&
+			(!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING)
+		) {
+			this.ws = null;
+			this.clearTimers();
 			this.connect();
 		}
 	}
 
 	disconnect(): void {
 		this.stopped = true;
+		this.hasConnectedOnce = false;
 		this.connectSeq++;
 		this.connectingPromise = false;
 		this.pendingEvent = null;

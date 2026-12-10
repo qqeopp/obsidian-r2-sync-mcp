@@ -18,23 +18,25 @@ export class InternalWriteTracker {
 	private writes = new Map<string, InternalWriteRecord>();
 
 	mark(path: string, meta?: { size?: number; mtime?: number; deleted?: boolean }): void {
+		const normalized = normalizeVaultRelPath(path);
 		const now = Date.now();
 		if (this.writes.size > 200) {
 			for (const [k, rec] of this.writes.entries()) {
 				if (rec.until <= now) this.writes.delete(k);
 			}
 		}
-		this.writes.set(path, {
+		this.writes.set(normalized, {
 			until: now + INTERNAL_WRITE_TTL_MS,
 			...meta,
 		});
 	}
 
 	isInternalPath(path: string): boolean {
-		const rec = this.writes.get(path);
+		const normalized = normalizeVaultRelPath(path);
+		const rec = this.writes.get(normalized);
 		if (!rec) return false;
 		if (Date.now() <= rec.until) return true;
-		this.writes.delete(path);
+		this.writes.delete(normalized);
 		return false;
 	}
 
@@ -42,10 +44,11 @@ export class InternalWriteTracker {
 		file: { path: string; stat?: { size: number; mtime: number } },
 		eventType: "write" | "delete",
 	): boolean {
-		const rec = this.writes.get(file.path);
+		const normalized = normalizeVaultRelPath(file.path);
+		const rec = this.writes.get(normalized);
 		if (!rec) return false;
 		if (Date.now() > rec.until) {
-			this.writes.delete(file.path);
+			this.writes.delete(normalized);
 			return false;
 		}
 		if (eventType === "delete") {
@@ -53,16 +56,16 @@ export class InternalWriteTracker {
 		}
 		if (rec.deleted) {
 			// User recreated the file after a sync delete; do not suppress.
-			this.writes.delete(file.path);
+			this.writes.delete(normalized);
 			return false;
 		}
 		if (file.stat) {
 			if (rec.size !== undefined && file.stat.size !== rec.size) {
-				this.writes.delete(file.path);
+				this.writes.delete(normalized);
 				return false;
 			}
 			if (rec.mtime !== undefined && file.stat.mtime > rec.mtime) {
-				this.writes.delete(file.path);
+				this.writes.delete(normalized);
 				return false;
 			}
 		}
@@ -237,7 +240,7 @@ export function createObsidianVaultIO(
 			.getFiles()
 			.filter((f) => !isBlockedVaultPath(f.path))
 			.map((f) => ({
-				path: f.path,
+				path: normalizeVaultRelPath(f.path),
 				size: f.stat.size,
 				mtime: f.stat.mtime,
 			}));

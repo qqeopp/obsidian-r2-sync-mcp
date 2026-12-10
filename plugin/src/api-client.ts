@@ -28,8 +28,24 @@ export interface R2UsageInfo {
 	apiError?: string;
 }
 
-const MULTIPART_THRESHOLD_BYTES = 15 * 1024 * 1024;
-const DEFAULT_CHUNK_BYTES = 10 * 1024 * 1024;
+export const MULTIPART_THRESHOLD_BYTES = 15 * 1024 * 1024;
+export const DEFAULT_CHUNK_BYTES = 10 * 1024 * 1024;
+
+export class QuotaExceededApiError extends Error {
+	readonly status = 507;
+
+	constructor(message: string) {
+		super(message);
+		this.name = "QuotaExceededApiError";
+	}
+}
+
+function createApiStatusError(status: number, message: string): Error {
+	if (status === 507) {
+		return new QuotaExceededApiError(message);
+	}
+	return new Error(message);
+}
 
 async function requestWithRetry(
 	params: RequestUrlParam,
@@ -247,7 +263,10 @@ export class CloudSyncApiClient implements SyncTransport {
 			return { status: "conflict", current: body.current ?? null };
 		}
 		if (res.status < 200 || res.status >= 300) {
-			throw new Error(`Upload failed (${res.status}) for ${path}: ${truncateErrorText(res.text)}`);
+			throw createApiStatusError(
+				res.status,
+				`Upload failed (${res.status}) for ${path}: ${truncateErrorText(res.text)}`,
+			);
 		}
 		const body = res.json as { file: RemoteFileChange; unchanged: boolean };
 		return { status: "ok", file: body.file, unchanged: body.unchanged };
@@ -292,7 +311,8 @@ export class CloudSyncApiClient implements SyncTransport {
 			return { status: "conflict", current: body.current ?? null };
 		}
 		if (startRes.status < 200 || startRes.status >= 300) {
-			throw new Error(
+			throw createApiStatusError(
+				startRes.status,
 				`Multipart start failed (${startRes.status}) for ${path}: ${truncateErrorText(startRes.text)}`,
 			);
 		}
@@ -330,7 +350,8 @@ export class CloudSyncApiClient implements SyncTransport {
 					3,
 				);
 				if (partRes.status < 200 || partRes.status >= 300) {
-					throw new Error(
+					throw createApiStatusError(
+						partRes.status,
 						`Multipart part ${partNumber}/${totalParts} failed (${partRes.status}) for ${path}: ${truncateErrorText(partRes.text)}`,
 					);
 				}
@@ -357,7 +378,8 @@ export class CloudSyncApiClient implements SyncTransport {
 				return { status: "conflict", current: body.current ?? null };
 			}
 			if (completeRes.status < 200 || completeRes.status >= 300) {
-				throw new Error(
+				throw createApiStatusError(
+					completeRes.status,
 					`Multipart complete failed (${completeRes.status}) for ${path}: ${truncateErrorText(completeRes.text)}`,
 				);
 			}
@@ -412,7 +434,8 @@ export class CloudSyncApiClient implements SyncTransport {
 			return { status: "conflict", current: body.current ?? null };
 		}
 		if (res.status < 200 || res.status >= 300) {
-			throw new Error(
+			throw createApiStatusError(
+				res.status,
 				`Move failed (${res.status}) for ${fromPath} -> ${toPath}: ${truncateErrorText(res.text)}`,
 			);
 		}
@@ -464,7 +487,8 @@ export class CloudSyncApiClient implements SyncTransport {
 			body: JSON.stringify({ path, version }),
 		});
 		if (res.status < 200 || res.status >= 300) {
-			throw new Error(
+			throw createApiStatusError(
+				res.status,
 				`Restore v${version} failed (${res.status}) for ${path}: ${truncateErrorText(res.text)}`,
 			);
 		}

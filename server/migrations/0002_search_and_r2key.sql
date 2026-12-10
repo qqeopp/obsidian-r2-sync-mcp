@@ -3,11 +3,16 @@
 
 ALTER TABLE files ADD COLUMN r2_key TEXT;
 
+CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files (deleted, sha256);
+CREATE INDEX IF NOT EXISTS idx_revisions_sha256 ON revisions (sha256);
+
 CREATE TABLE IF NOT EXISTS note_search_index (
   path TEXT PRIMARY KEY,
   version INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  content TEXT NOT NULL
+  content TEXT NOT NULL,
+  path_lower TEXT,
+  content_lower TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_note_search_updated ON note_search_index (updated_at DESC);
