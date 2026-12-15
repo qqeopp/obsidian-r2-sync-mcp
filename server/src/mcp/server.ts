@@ -511,6 +511,36 @@ function assertTextWriteSize(content: string, label = "Note content"): number {
 	return bytes;
 }
 
+const READ_ONLY_TOOL_ANNOTATIONS = {
+	readOnlyHint: true,
+	destructiveHint: false,
+	idempotentHint: true,
+	openWorldHint: false,
+} as const;
+
+function readOnlyToolMeta(title: string) {
+	return {
+		title,
+		annotations: {
+			title,
+			...READ_ONLY_TOOL_ANNOTATIONS,
+		},
+	};
+}
+
+function writeToolMeta(title: string, options: { destructive: boolean; idempotent: boolean }) {
+	return {
+		title,
+		annotations: {
+			title,
+			readOnlyHint: false,
+			destructiveHint: options.destructive,
+			idempotentHint: options.idempotent,
+			openWorldHint: false,
+		},
+	};
+}
+
 export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 	const scopes = props.scope ?? [];
 	const canWrite = scopes.includes("mcp:write");
@@ -559,6 +589,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"get_vault_stats",
 					{
+						...readOnlyToolMeta("Get Vault Statistics"),
 						description:
 							"Get vault file/type counts, total size, folders, and 10 most recently modified files.",
 						inputSchema: z.object({}),
@@ -586,6 +617,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"list_folders",
 					{
+						...readOnlyToolMeta("List Folders"),
 						description: "List folders with file counts.",
 						inputSchema: z.object({
 							prefix: z.string().optional().describe("Folder prefix filter"),
@@ -614,6 +646,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"get_vault_tree",
 					{
+						...readOnlyToolMeta("Get Vault Tree"),
 						description:
 							"Preferred first tool to inspect vault structure and folders. Returns a compact indented tree with modification dates (collapses attachment folders by default).",
 						inputSchema: z.object({
@@ -655,6 +688,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"list_notes",
 					{
+						...readOnlyToolMeta("List Notes"),
 						description:
 							"List vault files when filtering by prefix/extension, checking versions, or sorting by updatedAt; prefer get_vault_tree for overall structure.",
 						inputSchema: z.object({
@@ -711,6 +745,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"search_notes",
 					{
+						...readOnlyToolMeta("Search Notes"),
 						description:
 							"Search notes by path or content, returning 1-based line numbers and context hunks for targeted read_note calls.",
 						inputSchema: z.object({
@@ -761,6 +796,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"read_note",
 					{
+						...readOnlyToolMeta("Read Note"),
 						description:
 							"Read a note's text and version (also extracts Markdown from .docx/.xlsx/.xls/.odt/.ods). Supports optional 1-based startLine/endLine slicing.",
 						inputSchema: z.object({
@@ -846,6 +882,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"read_notes_batch",
 					{
+						...readOnlyToolMeta("Read Notes Batch"),
 						description:
 							"Read up to 10 text notes in one call (bounded by a 12 MB total payload budget).",
 						inputSchema: z.object({
@@ -949,6 +986,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"list_revisions",
 					{
+						...readOnlyToolMeta("List Note Revisions"),
 						description: "List archived revision metadata for a note.",
 						inputSchema: z.object({
 							path: z.string().min(1),
@@ -979,6 +1017,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"get_revision_content",
 					{
+						...readOnlyToolMeta("Get Revision Content"),
 						description: "Read archived text content of a specific revision.",
 						inputSchema: z.object({
 							path: z.string().min(1),
@@ -1013,6 +1052,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"read_image",
 					{
+						...readOnlyToolMeta("Read Image"),
 						description: "Read an image (.png/.jpg/.jpeg/.gif/.webp) for direct visual inspection.",
 						inputSchema: z.object({
 							path: z.string().min(1),
@@ -1107,6 +1147,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"read_pdf",
 					{
+						...readOnlyToolMeta("Read PDF"),
 						description:
 							"Extract PDF text as Markdown by page range or search keywords across pages.",
 						inputSchema: z.object({
@@ -1332,6 +1373,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"create_note",
 					{
+						...writeToolMeta("Create Note", { destructive: false, idempotent: false }),
 						description: "Create a new note (fails if path already exists).",
 						inputSchema: z.object({
 							path: z.string().min(1),
@@ -1365,6 +1407,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"update_note",
 					{
+						...writeToolMeta("Update Note", { destructive: true, idempotent: false }),
 						description:
 							"Overwrite an existing note (pass expectedVersion for optimistic locking).",
 						inputSchema: z.object({
@@ -1401,6 +1444,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"upsert_note",
 					{
+						...writeToolMeta("Upsert Note", { destructive: true, idempotent: true }),
 						description: "Create or overwrite a note, archiving prior version in revision history.",
 						inputSchema: z.object({
 							path: z.string().min(1),
@@ -1439,6 +1483,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"patch_note",
 					{
+						...writeToolMeta("Patch Note", { destructive: false, idempotent: false }),
 						description:
 							"Replace one or more exact substrings inside a note atomically without rewriting the whole file. Pass either (oldText + newText) or an ordered edits array.",
 						inputSchema: z.object({
@@ -1583,6 +1628,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"append_note",
 					{
+						...writeToolMeta("Append to Note", { destructive: false, idempotent: false }),
 						description: "Append text to the end of a note.",
 						inputSchema: z.object({
 							path: z.string().min(1),
@@ -1657,6 +1703,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"prepend_note",
 					{
+						...writeToolMeta("Prepend to Note", { destructive: false, idempotent: false }),
 						description: "Insert text at the top of a note (after YAML frontmatter by default).",
 						inputSchema: z.object({
 							path: z.string().min(1),
@@ -1734,6 +1781,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"update_frontmatter",
 					{
+						...writeToolMeta("Update Frontmatter", { destructive: false, idempotent: true }),
 						description: "Merge or delete YAML frontmatter fields without rewriting the body.",
 						inputSchema: z.object({
 							path: z.string().min(1),
@@ -1788,6 +1836,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"move_note",
 					{
+						...writeToolMeta("Move or Rename Note", { destructive: true, idempotent: false }),
 						description: "Rename or move a note.",
 						inputSchema: z.object({
 							fromPath: z.string().min(1),
@@ -1822,6 +1871,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"delete_note",
 					{
+						...writeToolMeta("Delete Note", { destructive: true, idempotent: true }),
 						description: "Soft-delete a note (archives content in revision history).",
 						inputSchema: z.object({
 							path: z.string().min(1),
@@ -1853,6 +1903,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 				server.registerTool(
 					"restore_revision",
 					{
+						...writeToolMeta("Restore Revision", { destructive: true, idempotent: false }),
 						description: "Restore a note to an archived revision.",
 						inputSchema: z.object({
 							path: z.string().min(1),

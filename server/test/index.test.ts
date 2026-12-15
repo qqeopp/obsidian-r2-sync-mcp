@@ -339,33 +339,71 @@ describe("Obsidian Cloud Sync + Remote MCP", () => {
 			method: "tools/list",
 			params: {},
 		});
-		const toolNames = (toolsListResp.result.tools as Array<{ name: string }>).map((t) => t.name);
+		const listedTools = toolsListResp.result.tools as Array<{
+			name: string;
+			title?: string;
+			annotations?: {
+				title?: string;
+				readOnlyHint?: boolean;
+				destructiveHint?: boolean;
+				idempotentHint?: boolean;
+				openWorldHint?: boolean;
+			};
+		}>;
+		const toolNames = listedTools.map((t) => t.name);
+		const readOnlyToolNames = [
+			"get_vault_stats",
+			"list_folders",
+			"get_vault_tree",
+			"list_notes",
+			"search_notes",
+			"read_note",
+			"read_notes_batch",
+			"read_image",
+			"read_pdf",
+			"list_revisions",
+			"get_revision_content",
+		];
+		const writeToolExpectations: Record<string, { destructive: boolean; idempotent: boolean }> = {
+			create_note: { destructive: false, idempotent: false },
+			update_note: { destructive: true, idempotent: false },
+			upsert_note: { destructive: true, idempotent: true },
+			patch_note: { destructive: false, idempotent: false },
+			append_note: { destructive: false, idempotent: false },
+			prepend_note: { destructive: false, idempotent: false },
+			update_frontmatter: { destructive: false, idempotent: true },
+			move_note: { destructive: true, idempotent: false },
+			delete_note: { destructive: true, idempotent: true },
+			restore_revision: { destructive: true, idempotent: false },
+		};
 		expect(toolNames).toEqual(
-			expect.arrayContaining([
-				"get_vault_stats",
-				"list_folders",
-				"get_vault_tree",
-				"list_notes",
-				"search_notes",
-				"read_note",
-				"read_notes_batch",
-				"read_image",
-				"read_pdf",
-				"list_revisions",
-				"get_revision_content",
-				"create_note",
-				"update_note",
-				"upsert_note",
-				"patch_note",
-				"append_note",
-				"prepend_note",
-				"update_frontmatter",
-				"move_note",
-				"delete_note",
-				"restore_revision",
-			]),
+			expect.arrayContaining([...readOnlyToolNames, ...Object.keys(writeToolExpectations)]),
 		);
 		expect(toolNames).toHaveLength(21);
+
+		const toolsByName = new Map(listedTools.map((t) => [t.name, t]));
+		for (const name of readOnlyToolNames) {
+			const tool = toolsByName.get(name);
+			expect(tool?.title).toBeTruthy();
+			expect(tool?.annotations).toEqual({
+				title: tool?.title,
+				readOnlyHint: true,
+				destructiveHint: false,
+				idempotentHint: true,
+				openWorldHint: false,
+			});
+		}
+		for (const [name, expected] of Object.entries(writeToolExpectations)) {
+			const tool = toolsByName.get(name);
+			expect(tool?.title).toBeTruthy();
+			expect(tool?.annotations).toEqual({
+				title: tool?.title,
+				readOnlyHint: false,
+				destructiveHint: expected.destructive,
+				idempotentHint: expected.idempotent,
+				openWorldHint: false,
+			});
+		}
 
 		const createResp = await callMcp(token, {
 			id: 2,
