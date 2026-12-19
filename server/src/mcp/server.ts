@@ -4,6 +4,8 @@ import { z } from "zod";
 import { mergeFrontmatter, prependAfterFrontmatter } from "../vault/frontmatter.ts";
 import {
 	arrayBufferToBase64,
+	formatPdfDocumentMarkdown,
+	inspectAndExtractOrSearchPdf,
 	parsePdfMarkdown,
 	sanitizeExtractedText,
 	searchPdfPages,
@@ -33,10 +35,33 @@ const MAX_MCP_TEXT_WRITE_BYTES = 5 * 1024 * 1024;
 const MAX_MCP_BATCH_TOTAL_BYTES = 12 * 1024 * 1024;
 const MCP_BATCH_CONCURRENCY = 3;
 const MAX_PDF_AI_CONVERT_BYTES = 10 * 1024 * 1024;
+const MAX_PDF_DIRECT_EXTRACT_BYTES = 22 * 1024 * 1024;
+const MAX_PDF_RANGE_EXTRACT_BYTES = 50 * 1024 * 1024;
+const LARGE_PDF_LOCK_THRESHOLD_BYTES = 8 * 1024 * 1024;
+const MAX_PDF_FULL_CACHE_PAGES = 100;
+const PDF_PARSE_TIMEOUT_MS = 25_000;
+const PDF_ABORT_CLEANUP_GRACE_MS = 1_500;
 const AI_CONVERT_TIMEOUT_MS = 28_000;
 const MIN_CACHEABLE_EXTRACTED_CHARS = 20;
 const MAX_AGENTS_MD_CHARS = 8000;
 const DEFAULT_VAULT_TIMEZONE = "Asia/Shanghai";
+
+let largePdfLockTail: Promise<void> = Promise.resolve();
+
+async function withLargePdfLock<T>(enabled: boolean, task: () => Promise<T>): Promise<T> {
+	if (!enabled) return task();
+	const prev = largePdfLockTail;
+	let release!: () => void;
+	largePdfLockTail = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	await prev;
+	try {
+		return await task();
+	} finally {
+		release();
+	}
+}
 
 const textEncoder = new TextEncoder();
 
@@ -61,6 +86,50 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
 	} finally {
 		if (timer !== undefined) {
 			clearTimeout(timer);
+		}
+	}
+}
+
+async function withAbortableTimeout<T>(
+	task: (signal: AbortSignal) => Promise<T>,
+	timeoutMs: number,
+	label: string,
+): Promise<T> {
+	const controller = new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let graceTimer: ReturnType<typeof setTimeout> | undefined;
+	const timeoutErr = new AiTimeoutError(
+		`${label} timed out after ${Math.round(timeoutMs / 1000)}s`,
+	);
+	const taskPromise = task(controller.signal);
+	// Suppress unhandled rejection if timeout settles while cleanup is still finishing
+	taskPromise.catch(() => {});
+	try {
+		return await Promise.race([
+			taskPromise,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => {
+					controller.abort(timeoutErr);
+					// Wait briefly for loadingTask.destroy() / transport.abort() cleanup before releasing the lock
+					const gracePromise = new Promise<void>((resolve) => {
+						graceTimer = setTimeout(resolve, PDF_ABORT_CLEANUP_GRACE_MS);
+					});
+					void Promise.race([taskPromise.catch(() => {}), gracePromise]).finally(() => {
+						if (graceTimer !== undefined) {
+							clearTimeout(graceTimer);
+							graceTimer = undefined;
+						}
+						reject(timeoutErr);
+					});
+				}, timeoutMs);
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+		}
+		if (graceTimer !== undefined) {
+			clearTimeout(graceTimer);
 		}
 	}
 }
@@ -1149,7 +1218,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 					{
 						...readOnlyToolMeta("Read PDF"),
 						description:
-							"Extract PDF text as Markdown by page range or search keywords across pages.",
+							"Extract PDF text (including PPT tables and CJK text) by page range or search keywords across pages. Supports large PDFs up to 50 MB via on-demand page slicing.",
 						inputSchema: z.object({
 							path: z.string().min(1),
 							startPage: z
@@ -1157,7 +1226,9 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 								.int()
 								.min(1)
 								.optional()
-								.describe("1-based start page (default 1)"),
+								.describe(
+									"1-based start page (default 1; also sets search start page on large/long PDFs)",
+								),
 							endPage: z
 								.number()
 								.int()
@@ -1174,7 +1245,13 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 								.describe(
 									"0-based character offset within startPage when continuing a single page truncated at maxChars",
 								),
-							query: z.string().min(1).optional().describe("Keyword to search across all pages"),
+							query: z
+								.string()
+								.min(1)
+								.optional()
+								.describe(
+									"Keyword to search across pages (on uncached large/long PDFs, searches a window from startPage and returns nextSearchPage)",
+								),
 							maxChars: z
 								.number()
 								.int()
@@ -1193,6 +1270,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 					async ({ path, startPage, endPage, charOffset, query, maxChars, forceRefresh }) => {
 						const startedAt = Date.now();
 						let cached = false;
+						let extractor = "cache";
 						try {
 							const normalized = assertReadablePath(path);
 							if (!isPdfPath(normalized)) {
@@ -1203,6 +1281,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 								throw new NotFoundError(`File not found: ${normalized}`);
 							}
 
+							const sizeMb = (meta.size / (1024 * 1024)).toFixed(1);
 							let markdown = forceRefresh ? null : await vault.getCachedPdfMarkdown(meta.sha256);
 							if (markdown !== null && markdown.trim().length === 0) {
 								markdown = null;
@@ -1210,8 +1289,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 							cached = markdown !== null;
 
 							if (markdown === null) {
-								const sizeMb = (meta.size / (1024 * 1024)).toFixed(1);
-								if (meta.size > MAX_PDF_AI_CONVERT_BYTES) {
+								if (meta.size > MAX_PDF_RANGE_EXTRACT_BYTES) {
 									console.log(
 										JSON.stringify({
 											event: "mcp_tool",
@@ -1223,32 +1301,65 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 										}),
 									);
 									return mcpText(
-										`PDF "${normalized}" (${sizeMb} MB) exceeds the edge PDF extraction limit (max 10 MB). Split the PDF into smaller chapter files or summarize key chapters into Markdown notes in Obsidian.`,
+										`PDF "${normalized}" (${sizeMb} MB) exceeds the edge PDF extraction limit (max 50 MB). Split the PDF into smaller chapter files or summarize key chapters into Markdown notes in Obsidian.`,
 										true,
 									);
 								}
-								if (!env.AI) {
-									return mcpText("Workers AI binding is not configured on this server.", true);
-								}
 
-								const { object } = await vault.readFile(normalized);
-								const bytes = await object.arrayBuffer();
-								const basename = normalized.slice(normalized.lastIndexOf("/") + 1);
-								try {
-									const converted = await withTimeout(
-										env.AI.toMarkdown({
-											name: basename,
-											blob: new Blob([bytes], { type: "application/pdf" }),
-										}),
-										AI_CONVERT_TIMEOUT_MS,
-										`PDF extraction (${normalized})`,
-									);
-									if (converted.format === "error") {
-										console.warn(`PDF extraction failed for ${normalized}:`, converted.error);
+								const needsLock = meta.size > LARGE_PDF_LOCK_THRESHOLD_BYTES;
+
+								// Tier 2 (22-50 MB): stream only needed pages via R2 byte-range requests without downloading the whole file.
+								if (meta.size > MAX_PDF_DIRECT_EXTRACT_BYTES) {
+									extractor = "pdfjs-range";
+									let rangeResult: Awaited<ReturnType<typeof inspectAndExtractOrSearchPdf>>;
+									try {
+										rangeResult = await withLargePdfLock(needsLock, () =>
+											withAbortableTimeout(
+												(signal) =>
+													inspectAndExtractOrSearchPdf(
+														{
+															rangeReader: {
+																size: meta.size,
+																readRange: async (offset, length) => {
+																	if (signal.aborted) {
+																		throw signal.reason instanceof Error
+																			? signal.reason
+																			: new Error("PDF range read aborted");
+																	}
+																	const obj = await vault.readFileRangeByMeta(meta, {
+																		offset,
+																		length,
+																	});
+																	if (!obj) {
+																		throw new NotFoundError(
+																			`PDF object missing in R2: ${normalized}`,
+																		);
+																	}
+																	return obj.arrayBuffer();
+																},
+															},
+														},
+														{
+															query,
+															startPage,
+															endPage,
+															maxChars,
+															charOffset,
+															signal,
+														},
+													),
+												PDF_PARSE_TIMEOUT_MS,
+												`PDF range extraction (${normalized})`,
+											),
+										);
+									} catch (pdfErr) {
+										if (pdfErr instanceof NotFoundError) throw pdfErr;
+										console.warn(`PDF.js range extraction failed for ${normalized}:`, pdfErr);
 										console.log(
 											JSON.stringify({
 												event: "mcp_tool",
 												tool: "read_pdf",
+												extractor,
 												status: "error",
 												cached: false,
 												sizeBytes: meta.size,
@@ -1256,20 +1367,280 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 											}),
 										);
 										return mcpText(
-											classifyAiConversionError(converted.error, normalized, sizeMb, "PDF"),
+											classifyAiConversionError(pdfErr, normalized, sizeMb, "PDF"),
 											true,
 										);
 									}
-									if (typeof converted.data !== "string") {
-										console.warn(`PDF extraction returned non-string payload for ${normalized}`);
+
+									if (rangeResult.kind === "searched") {
+										const sr = rangeResult.result;
+										const budgetLabel =
+											sr.rangeBudgetReason === "bytes"
+												? "the 8 MB range byte budget (large embedded fonts or media streams)"
+												: "the range chunk budget";
+										if (sr.searchedEndPage < sr.searchedStartPage && sr.rangeBudgetReached) {
+											return mcpText(
+												`PDF "${normalized}" (${sizeMb} MB) exceeded ${budgetLabel} for this search. Retry with a narrower page window (e.g. startPage=${startPage ?? 1}, endPage=${(startPage ?? 1) + 4}).`,
+												true,
+											);
+										}
+										const warnings: string[] = [];
+										if (sr.rangeBudgetReached) {
+											warnings.push(
+												sr.nextSearchPage !== null
+													? `Search stopped early at page ${sr.searchedEndPage} due to ${budgetLabel}; continue with startPage=${sr.nextSearchPage}.`
+													: `Search stopped early due to ${budgetLabel}; retry with a narrower page window.`,
+											);
+										}
+										if (
+											sr.searchedEndPage >= sr.searchedStartPage &&
+											sr.extractedCharsInWindow < 30
+										) {
+											warnings.push(
+												"Extracted text in the searched page window is nearly empty; this PDF may be a scanned image-only document without an embedded text layer.",
+											);
+										}
+										const warning = warnings.length > 0 ? warnings.join(" ") : undefined;
+										const payload = JSON.stringify({
+											path: meta.path,
+											version: meta.version,
+											size: meta.size,
+											totalPages: sr.totalPages,
+											cached: false,
+											extractor,
+											query,
+											searchedStartPage: sr.searchedStartPage,
+											searchedEndPage: sr.searchedEndPage,
+											nextSearchPage: sr.nextSearchPage,
+											rangeBudgetReached: sr.rangeBudgetReached,
+											...(sr.rangeBudgetReason ? { rangeBudgetReason: sr.rangeBudgetReason } : {}),
+											matchCount: sr.matches.length,
+											matches: sr.matches,
+											...(warning ? { warning } : {}),
+										});
+										console.log(
+											JSON.stringify({
+												event: "mcp_tool",
+												tool: "read_pdf",
+												mode: "search",
+												extractor,
+												status: "ok",
+												cached: false,
+												rangeRequests: sr.rangeRequests,
+												rangeBytes: sr.rangeBytes,
+												rangeBudgetReached: sr.rangeBudgetReached,
+												...(sr.rangeBudgetReason
+													? { rangeBudgetReason: sr.rangeBudgetReason }
+													: {}),
+												payloadBytes: textEncoder.encode(payload).byteLength,
+												durationMs: Date.now() - startedAt,
+											}),
+										);
+										return mcpText(payload);
+									}
+
+									const er = rangeResult.result;
+									const extractBudgetLabel =
+										er.rangeBudgetReason === "bytes"
+											? "the 8 MB range byte budget (large embedded fonts or media streams)"
+											: "the range chunk budget";
+									if (er.pages.length === 0 && er.rangeBudgetReached) {
 										return mcpText(
-											`Failed to extract text from PDF "${normalized}" (${sizeMb} MB).`,
+											`PDF "${normalized}" (${sizeMb} MB) exceeded ${extractBudgetLabel} for this request. Retry with a narrower page range (e.g. startPage=${startPage ?? 1}, endPage=${(startPage ?? 1) + 4}).`,
 											true,
 										);
 									}
-									markdown = sanitizeExtractedText(converted.data);
-								} catch (aiErr) {
-									console.warn(`PDF extraction error for ${normalized}:`, aiErr);
+									const sliced = slicePdfPages(
+										{ metadata: er.metadata, pages: er.pages },
+										{
+											startPage,
+											endPage,
+											maxChars,
+											charOffset,
+											totalPagesOverride: er.totalPages,
+										},
+									);
+									const extractedChars = er.pages.reduce(
+										(sum, p) => sum + p.content.replace(/\s+/g, "").length,
+										0,
+									);
+									const warnings: string[] = [];
+									if (er.rangeBudgetReached) {
+										warnings.push(
+											sliced.nextPage !== null
+												? `Extraction stopped early at page ${sliced.endPage} due to ${extractBudgetLabel}; continue with startPage=${sliced.nextPage}.`
+												: `Extraction stopped early due to ${extractBudgetLabel}; retry with a narrower page range.`,
+										);
+									}
+									if (extractedChars < 30) {
+										warnings.push(
+											"Extracted text in the requested page range is nearly empty; these pages may be scanned images without an embedded text layer.",
+										);
+									}
+									const warning = warnings.length > 0 ? warnings.join(" ") : undefined;
+									const payload = JSON.stringify({
+										path: meta.path,
+										version: meta.version,
+										size: meta.size,
+										cached: false,
+										extractor,
+										rangeBudgetReached: er.rangeBudgetReached,
+										...(er.rangeBudgetReason ? { rangeBudgetReason: er.rangeBudgetReason } : {}),
+										...sliced,
+										...(warning ? { warning } : {}),
+									});
+									console.log(
+										JSON.stringify({
+											event: "mcp_tool",
+											tool: "read_pdf",
+											mode: "slice",
+											extractor,
+											status: "ok",
+											cached: false,
+											truncated: sliced.truncated,
+											rangeRequests: er.rangeRequests,
+											rangeBytes: er.rangeBytes,
+											rangeBudgetReached: er.rangeBudgetReached,
+											...(er.rangeBudgetReason ? { rangeBudgetReason: er.rangeBudgetReason } : {}),
+											payloadBytes: textEncoder.encode(payload).byteLength,
+											durationMs: Date.now() - startedAt,
+										}),
+									);
+									return mcpText(payload);
+								}
+
+								// Tier 1 (<= 22 MB): single R2 read + PDF.js extraction (full-doc cache for <= 100 pages; on-demand slice for > 100 pages).
+								const outcome = await withLargePdfLock(needsLock, async () => {
+									const { object } = await vault.readFile(normalized);
+									let aiFallbackBytes: ArrayBuffer | null = await object.arrayBuffer();
+									let pdfBytes: Uint8Array | null = new Uint8Array(aiFallbackBytes);
+									if (meta.size > MAX_PDF_AI_CONVERT_BYTES || !env.AI) {
+										aiFallbackBytes = null;
+									}
+
+									let pdfJsFailure: unknown = null;
+									let directParsed: Awaited<
+										ReturnType<typeof inspectAndExtractOrSearchPdf>
+									> | null = null;
+									try {
+										const dataForParse = pdfBytes;
+										pdfBytes = null;
+										directParsed = await withAbortableTimeout(
+											(signal) =>
+												inspectAndExtractOrSearchPdf(
+													{ data: dataForParse },
+													{
+														query,
+														startPage,
+														endPage,
+														maxChars,
+														charOffset,
+														extractAllIfPagesAtMost: MAX_PDF_FULL_CACHE_PAGES,
+														signal,
+													},
+												),
+											PDF_PARSE_TIMEOUT_MS,
+											`PDF text extraction (${normalized})`,
+										);
+									} catch (pdfErr) {
+										pdfJsFailure = pdfErr;
+										console.warn(`PDF.js extraction failed for ${normalized}:`, pdfErr);
+									}
+
+									// Long PDF (> 100 pages) in direct buffer: return on-demand search or page slice without caching all pages.
+									if (directParsed && directParsed.kind === "searched") {
+										return { kind: "sliced-search" as const, result: directParsed.result };
+									}
+									if (
+										directParsed &&
+										directParsed.kind === "extracted" &&
+										!directParsed.result.fullDocumentExtracted
+									) {
+										return { kind: "sliced-extract" as const, result: directParsed.result };
+									}
+
+									let extractedMarkdown: string | null = null;
+									let usedExtractor = "pdfjs";
+									let pdfJsNonWsChars = 0;
+
+									if (directParsed && directParsed.kind === "extracted") {
+										const docMd = formatPdfDocumentMarkdown({
+											metadata: directParsed.result.metadata,
+											pages: directParsed.result.pages,
+										});
+										pdfJsNonWsChars = directParsed.result.pages.reduce(
+											(sum, p) => sum + p.content.replace(/\s+/g, "").length,
+											0,
+										);
+										extractedMarkdown = docMd;
+									}
+
+									// Fallback to Workers AI toMarkdown only if PDF.js failed or yielded near-empty text (scanned PDF) and file <= 10 MB.
+									const shouldFallbackToAi =
+										(pdfJsFailure !== null || pdfJsNonWsChars < 30) &&
+										meta.size <= MAX_PDF_AI_CONVERT_BYTES &&
+										aiFallbackBytes !== null &&
+										Boolean(env.AI);
+
+									if (shouldFallbackToAi && env.AI && aiFallbackBytes !== null) {
+										const basename = normalized.slice(normalized.lastIndexOf("/") + 1);
+										try {
+											const converted = await withTimeout(
+												env.AI.toMarkdown({
+													name: basename,
+													blob: new Blob([aiFallbackBytes], { type: "application/pdf" }),
+												}),
+												AI_CONVERT_TIMEOUT_MS,
+												`PDF extraction (${normalized})`,
+											);
+											if (converted.format === "error") {
+												console.warn(
+													`Workers AI PDF fallback failed for ${normalized}:`,
+													converted.error,
+												);
+												if (pdfJsFailure !== null) {
+													return {
+														kind: "error" as const,
+														message: classifyAiConversionError(
+															converted.error,
+															normalized,
+															sizeMb,
+															"PDF",
+														),
+													};
+												}
+											} else if (typeof converted.data === "string") {
+												const aiMd = sanitizeExtractedText(converted.data);
+												const aiNonWs = aiMd.replace(/\s+/g, "").length;
+												if (pdfJsFailure !== null || aiNonWs > pdfJsNonWsChars) {
+													extractedMarkdown = aiMd;
+													usedExtractor = "workers-ai";
+												}
+											}
+										} catch (aiErr) {
+											console.warn(`Workers AI PDF fallback error for ${normalized}:`, aiErr);
+											if (pdfJsFailure !== null) {
+												return {
+													kind: "error" as const,
+													message: classifyAiConversionError(aiErr, normalized, sizeMb, "PDF"),
+												};
+											}
+										}
+									} else if (pdfJsFailure !== null) {
+										return {
+											kind: "error" as const,
+											message: classifyAiConversionError(pdfJsFailure, normalized, sizeMb, "PDF"),
+										};
+									}
+
+									return {
+										kind: "markdown" as const,
+										markdown: extractedMarkdown ?? "",
+										extractor: usedExtractor,
+									};
+								});
+
+								if (outcome.kind === "error") {
 									console.log(
 										JSON.stringify({
 											event: "mcp_tool",
@@ -1280,8 +1651,94 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 											durationMs: Date.now() - startedAt,
 										}),
 									);
-									return mcpText(classifyAiConversionError(aiErr, normalized, sizeMb, "PDF"), true);
+									return mcpText(outcome.message, true);
 								}
+
+								if (outcome.kind === "sliced-search") {
+									extractor = "pdfjs-slice";
+									const sr = outcome.result;
+									const scannedWarning =
+										sr.searchedEndPage >= sr.searchedStartPage && sr.extractedCharsInWindow < 30
+											? "Extracted text in the searched page window is nearly empty; this PDF may be a scanned image-only document without an embedded text layer."
+											: undefined;
+									const payload = JSON.stringify({
+										path: meta.path,
+										version: meta.version,
+										size: meta.size,
+										totalPages: sr.totalPages,
+										cached: false,
+										extractor,
+										query,
+										searchedStartPage: sr.searchedStartPage,
+										searchedEndPage: sr.searchedEndPage,
+										nextSearchPage: sr.nextSearchPage,
+										matchCount: sr.matches.length,
+										matches: sr.matches,
+										...(scannedWarning ? { warning: scannedWarning } : {}),
+									});
+									console.log(
+										JSON.stringify({
+											event: "mcp_tool",
+											tool: "read_pdf",
+											mode: "search",
+											extractor,
+											status: "ok",
+											cached: false,
+											payloadBytes: textEncoder.encode(payload).byteLength,
+											durationMs: Date.now() - startedAt,
+										}),
+									);
+									return mcpText(payload);
+								}
+
+								if (outcome.kind === "sliced-extract") {
+									extractor = "pdfjs-slice";
+									const er = outcome.result;
+									const sliced = slicePdfPages(
+										{ metadata: er.metadata, pages: er.pages },
+										{
+											startPage,
+											endPage,
+											maxChars,
+											charOffset,
+											totalPagesOverride: er.totalPages,
+										},
+									);
+									const extractedChars = er.pages.reduce(
+										(sum, p) => sum + p.content.replace(/\s+/g, "").length,
+										0,
+									);
+									const warning =
+										extractedChars < 30
+											? "Extracted text in the requested page range is nearly empty; these pages may be scanned images without an embedded text layer."
+											: undefined;
+									const payload = JSON.stringify({
+										path: meta.path,
+										version: meta.version,
+										size: meta.size,
+										cached: false,
+										extractor,
+										...sliced,
+										...(warning ? { warning } : {}),
+									});
+									console.log(
+										JSON.stringify({
+											event: "mcp_tool",
+											tool: "read_pdf",
+											mode: "slice",
+											extractor,
+											status: "ok",
+											cached: false,
+											truncated: sliced.truncated,
+											payloadBytes: textEncoder.encode(payload).byteLength,
+											durationMs: Date.now() - startedAt,
+										}),
+									);
+									return mcpText(payload);
+								}
+
+								markdown = outcome.markdown;
+								extractor = outcome.extractor;
 
 								const nonWsChars = markdown.replace(/\s+/g, "").length;
 								if (nonWsChars >= MIN_CACHEABLE_EXTRACTED_CHARS) {
@@ -1312,6 +1769,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 									totalPages:
 										parsed.pages.length > 0 ? parsed.pages[parsed.pages.length - 1].page : 0,
 									cached,
+									extractor,
 									query,
 									matchCount: hits.length,
 									matches: hits,
@@ -1322,6 +1780,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 										event: "mcp_tool",
 										tool: "read_pdf",
 										mode: "search",
+										extractor,
 										status: "ok",
 										cached,
 										payloadBytes: textEncoder.encode(payload).byteLength,
@@ -1337,6 +1796,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 								version: meta.version,
 								size: meta.size,
 								cached,
+								extractor,
 								...sliced,
 								...(warning ? { warning } : {}),
 							});
@@ -1345,6 +1805,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 									event: "mcp_tool",
 									tool: "read_pdf",
 									mode: "slice",
+									extractor,
 									status: "ok",
 									cached,
 									truncated: sliced.truncated,
@@ -1358,6 +1819,7 @@ export function createVaultMcpHandler(env: Env, props: McpAuthProps) {
 								JSON.stringify({
 									event: "mcp_tool",
 									tool: "read_pdf",
+									extractor,
 									status: "error",
 									cached,
 									durationMs: Date.now() - startedAt,

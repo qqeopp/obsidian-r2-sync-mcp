@@ -19,6 +19,7 @@
 		"@modelcontextprotocol/server": "^2.4.0",
 		"agents": "^0.33.0",
 		"hono": "^4.13.19",
+		"unpdf": "^3.1.0",
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {

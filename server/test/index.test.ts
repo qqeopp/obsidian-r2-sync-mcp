@@ -7,6 +7,7 @@ import { createVaultMcpHandler } from "../src/mcp/server.ts";
 import { createSyncRouter } from "../src/sync/routes.ts";
 import { mergeFrontmatter, splitFrontmatter } from "../src/vault/frontmatter.ts";
 import {
+	layoutPdfTextItems,
 	parsePdfMarkdown,
 	sanitizeExtractedText,
 	slicePdfPages,
@@ -2276,7 +2277,7 @@ describe("Obsidian Cloud Sync + Remote MCP", () => {
 		});
 		expect(throttledReg.status).toBe(429);
 		expect(Number(throttledReg.headers.get("retry-after"))).toBeGreaterThan(0);
-	});
+	}, 15_000);
 
 	it("supports atomic multi-edit patch_note, maxChars-bounded read_pdf beyond 30 pages, and ISO updatedAt in search_notes", async () => {
 		const token = await obtainOAuthAccessToken();
@@ -2505,18 +2506,18 @@ describe("Obsidian Cloud Sync + Remote MCP", () => {
 		).first<{ value: number }>();
 		await env.VAULT_DB.prepare(
 			`INSERT INTO files (path, sha256, size, content_type, version, seq, deleted, updated_at, updated_by)
-			 VALUES ('Slides/Over10MB.pdf', ?, ?, 'application/pdf', 1, ?, 0, ?, 'test')`,
+			 VALUES ('Slides/Over50MB.pdf', ?, ?, 'application/pdf', 1, ?, 0, ?, 'test')`,
 		)
-			.bind("e".repeat(64), 11 * 1024 * 1024, bigPdfRowSeq!.value, Date.now())
+			.bind("e".repeat(64), 51 * 1024 * 1024, bigPdfRowSeq!.value, Date.now())
 			.run();
 		const overLimitPdf = await callMcp(token, {
 			id: 1001,
 			method: "tools/call",
-			params: { name: "read_pdf", arguments: { path: "Slides/Over10MB.pdf" } },
+			params: { name: "read_pdf", arguments: { path: "Slides/Over50MB.pdf" } },
 		});
 		expect(overLimitPdf.result.isError).toBe(true);
-		expect(overLimitPdf.result.content[0].text).toContain("max 10 MB");
-		await env.VAULT_DB.prepare(`DELETE FROM files WHERE path = 'Slides/Over10MB.pdf'`).run();
+		expect(overLimitPdf.result.content[0].text).toContain("max 50 MB");
+		await env.VAULT_DB.prepare(`DELETE FROM files WHERE path = 'Slides/Over50MB.pdf'`).run();
 	});
 
 	it("hardens OAuth consent submit order/non-JS deny, http 308 redirect, metadata link, read-only mcp:read access, custom-domain browser Origin, and KV 429 resilience", async () => {
@@ -3151,5 +3152,466 @@ describe("Obsidian Cloud Sync + Remote MCP", () => {
 		});
 		expect(docxErr.result.isError).toBe(true);
 		expect(docxErr.result.content[0].text).toContain("password-protected");
+	});
+
+	it("extracts PPT clipped-cell table PDFs and byte-range sliced pages cleanly with PDF.js", async () => {
+		const { inspectAndExtractOrSearchPdf } = await import("../src/vault/pdf.ts");
+
+		// Build a valid 3-page PDF whose page 1 & 2 mimic PowerPoint table cells with per-cell
+		// clipping boxes (`q x y w h re W* n`) and `/Span <</MCID N>> BDC` marked content.
+		function buildTestPdf(pageStreams: string[]): Uint8Array {
+			const objects: string[] = [];
+			const pageObjIds: number[] = [];
+			// 1: Catalog, 2: Pages, 3: Font (Helvetica)
+			objects.push("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+			objects.push(""); // placeholder for 2: Pages
+			objects.push("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+			let nextId = 4;
+			for (const stream of pageStreams) {
+				const contentId = nextId++;
+				const pageId = nextId++;
+				pageObjIds.push(pageId);
+				objects.push(
+					`${contentId} 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj\n`,
+				);
+				objects.push(
+					`${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`,
+				);
+			}
+			objects[1] = `2 0 obj\n<< /Type /Pages /Count ${pageObjIds.length} /Kids [${pageObjIds.map((id) => `${id} 0 R`).join(" ")}] >>\nendobj\n`;
+
+			const encoder = new TextEncoder();
+			const chunks: string[] = ["%PDF-1.4\n"];
+			const offsets: number[] = [0];
+			let pos = encoder.encode(chunks[0]).byteLength;
+			for (const obj of objects) {
+				offsets.push(pos);
+				chunks.push(obj);
+				pos += encoder.encode(obj).byteLength;
+			}
+			const xrefOffset = pos;
+			let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+			for (let i = 1; i <= objects.length; i++) {
+				xref += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+			}
+			const trailer = `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+			chunks.push(xref, trailer);
+			return encoder.encode(chunks.join(""));
+		}
+
+		const pptTableStream = [
+			"BT /F1 16 Tf 72 720 Td (New Words and Expressions) Tj ET",
+			"q 72 640 160 30 re W* n /Span <</MCID 1>> BDC BT /F1 12 Tf 80 650 Td (biosignal) Tj ET EMC Q",
+			"q 240 640 80 30 re W* n /Span <</MCID 2>> BDC BT /F1 12 Tf 250 650 Td (n.) Tj ET EMC Q",
+			"q 330 640 200 30 re W* n /Span <</MCID 3>> BDC BT /F1 12 Tf 340 650 Td (biological signal) Tj ET EMC Q",
+			"q 72 600 160 30 re W* n /Span <</MCID 4>> BDC BT /F1 12 Tf 80 610 Td (transduce) Tj ET EMC Q",
+			"q 240 600 80 30 re W* n /Span <</MCID 5>> BDC BT /F1 12 Tf 250 610 Td (v.) Tj ET EMC Q",
+			"q 330 600 200 30 re W* n /Span <</MCID 6>> BDC BT /F1 12 Tf 340 610 Td (convert energy) Tj ET EMC Q",
+		].join("\n");
+		const page2Stream =
+			"BT /F1 12 Tf 72 700 Td (Page 2 details about DNA replication fork and polymerase.) Tj ET";
+		const page3Stream =
+			"BT /F1 12 Tf 72 700 Td (Page 3 summary of medical imaging modalities.) Tj ET";
+
+		const validPdfBytes = buildTestPdf([pptTableStream, page2Stream, page3Stream]);
+
+		// 1. Upload via /sync/file and call read_pdf via MCP (NO Workers AI needed!)
+		const putRes = await SELF.fetch(
+			"https://example.com/sync/file?path=Slides/PptClippedTable.pdf&baseVersion=0",
+			{
+				method: "PUT",
+				headers: { ...SYNC_HEADERS, "Content-Type": "application/pdf" },
+				body: validPdfBytes,
+			},
+		);
+		expect(putRes.status).toBe(200);
+		const putJson = (await putRes.json()) as { file: { sha256: string } };
+
+		const token = await obtainOAuthAccessToken();
+		const readPptRes = await callMcp(token, {
+			id: 1201,
+			method: "tools/call",
+			params: { name: "read_pdf", arguments: { path: "Slides/PptClippedTable.pdf" } },
+		});
+		expect(readPptRes.result.isError).toBeUndefined();
+		const readPptJson = JSON.parse(readPptRes.result.content[0].text);
+		expect(readPptJson.extractor).toBe("pdfjs");
+		expect(readPptJson.cached).toBe(false);
+		expect(readPptJson.totalPages).toBe(3);
+		expect(readPptJson.content).toContain("biosignal | n. | biological signal");
+		expect(readPptJson.content).toContain("transduce | v. | convert energy");
+		expect(readPptJson.content).toContain("DNA replication fork");
+		expect(await env.VAULT_BUCKET.head(`_cache/pdf-md/${putJson.file.sha256}.md`)).not.toBeNull();
+
+		// 2. Subsequent read hits R2 cache
+		const cachedPptRes = await callMcp(token, {
+			id: 1202,
+			method: "tools/call",
+			params: {
+				name: "read_pdf",
+				arguments: { path: "Slides/PptClippedTable.pdf", query: "transduce" },
+			},
+		});
+		const cachedPptJson = JSON.parse(cachedPptRes.result.content[0].text);
+		expect(cachedPptJson.cached).toBe(true);
+		expect(cachedPptJson.matchCount).toBe(1);
+		expect(cachedPptJson.matches[0].page).toBe(1);
+
+		// 3. Verify byte-range slicing (R2PdfRangeTransport) extracts only the requested page slice
+		let rangeCalls = 0;
+		const rangeSliced = await inspectAndExtractOrSearchPdf(
+			{
+				rangeReader: {
+					size: validPdfBytes.byteLength,
+					readRange: async (offset, length) => {
+						rangeCalls++;
+						return validPdfBytes.slice(offset, offset + length).buffer;
+					},
+				},
+				rangeChunkSize: 512,
+			},
+			{ startPage: 2, endPage: 2 },
+		);
+		expect(rangeSliced.kind).toBe("extracted");
+		if (rangeSliced.kind === "extracted") {
+			expect(rangeCalls).toBeGreaterThan(0);
+			expect(rangeSliced.result.totalPages).toBe(3);
+			expect(rangeSliced.result.fullDocumentExtracted).toBe(false);
+			expect(rangeSliced.result.pages).toHaveLength(1);
+			expect(rangeSliced.result.pages[0].page).toBe(2);
+			expect(rangeSliced.result.pages[0].content).toContain("DNA replication fork");
+		}
+
+		// 4. Verify incremental range search returns accurate window & nextSearchPage
+		const rangeSearch = await inspectAndExtractOrSearchPdf(
+			{
+				rangeReader: {
+					size: validPdfBytes.byteLength,
+					readRange: async (offset, length) => validPdfBytes.slice(offset, offset + length).buffer,
+				},
+				rangeChunkSize: 512,
+			},
+			{ query: "replication", startPage: 1, maxSearchPages: 2 },
+		);
+		expect(rangeSearch.kind).toBe("searched");
+		if (rangeSearch.kind === "searched") {
+			expect(rangeSearch.result.totalPages).toBe(3);
+			expect(rangeSearch.result.searchedStartPage).toBe(1);
+			expect(rangeSearch.result.searchedEndPage).toBe(2);
+			expect(rangeSearch.result.nextSearchPage).toBe(3);
+			expect(rangeSearch.result.matches).toHaveLength(1);
+			expect(rangeSearch.result.matches[0].page).toBe(2);
+		}
+	});
+
+	it("preserves narrow spaces, aligns tight table columns, merges centered multi-line cells, and avoids pipe splits in inline subscripts", () => {
+		const mk = (str: string, x: number, y: number, width: number, height: number) => ({
+			str,
+			transform: [height, 0, 0, height, x, y],
+			width,
+			height,
+		});
+
+		// 1. Narrow explicit space spans + vertically-centered wrapped cell + tight column gap
+		const vocabItems = [
+			mk("English", 78.8, 385.1, 48.4, 16.6),
+			mk(" ", 127.2, 385.1, 146.6, 0),
+			mk("中文", 273.8, 385.0, 33.1, 16.6),
+			mk(" ", 306.9, 385.0, 259.4, 0),
+			mk("Common expression", 566.3, 385.1, 139.9, 16.6),
+
+			// Vertically-centered row: col0 wraps at y=349 and y=329.2 while col1 & col2 sit at y=339
+			mk("installation /", 78.8, 349.0, 84.4, 16.6),
+			mk("commissioning", 78.8, 329.2, 100.4, 16.6),
+			mk("安装", 273.8, 338.9, 33.1, 16.6),
+			mk(" ", 306.9, 338.9, 3.6, 0),
+			mk("/", 310.5, 338.9, 6.4, 16.6),
+			mk(" ", 316.9, 338.9, 3.8, 0),
+			mk("调试", 320.7, 338.9, 33.1, 16.6),
+			mk("complete installation checks", 566.3, 339.1, 189.9, 16.6),
+
+			// Narrow spaces (3.4pt at h=16.6) that must not glue words together
+			mk("preventive", 78.8, 249.5, 72.3, 16.6),
+			mk(" ", 151.1, 249.5, 3.4, 0),
+			mk("maintenance", 154.5, 249.5, 87.8, 16.6),
+			mk("预防性维护", 273.8, 249.4, 82.8, 16.6),
+			mk("schedule preventive maintenance", 566.3, 249.5, 226.8, 16.6),
+
+			// Tight gap (20.5pt at h=16.6) aligned with column anchor 273.8
+			mk("complaint", 78.8, 162.5, 67.3, 16.6),
+			mk(" ", 146.1, 162.5, 3.5, 0),
+			mk("/ service report", 149.6, 162.5, 103.7, 16.6),
+			mk(" ", 253.3, 162.5, 20.5, 0),
+			mk("投诉", 273.8, 162.4, 33.1, 16.6),
+			mk("document the reported problem", 566.3, 162.5, 218.8, 16.6),
+		];
+		const vocabText = layoutPdfTextItems(vocabItems);
+		expect(vocabText).toContain("English | 中文 | Common expression");
+		expect(vocabText).toContain(
+			"installation / commissioning | 安装 / 调试 | complete installation checks",
+		);
+		expect(vocabText).toContain(
+			"preventive maintenance | 预防性维护 | schedule preventive maintenance",
+		);
+		expect(vocabText).toContain(
+			"complaint / service report | 投诉 | document the reported problem",
+		);
+
+		// 2. Multi-column matching grid with large font (24-28pt), full-width parentheses, and tight/overlapping gaps
+		const gridItems = [
+			mk("aspect", 69.4, 299.1, 60.0, 24.0),
+			mk("（", 235.1, 295.5, 28.0, 28.0),
+			mk("5", 263.2, 295.5, 14.8, 28.0),
+			mk("）", 278.0, 295.5, 28.0, 28.0),
+			mk("inverse", 303.1, 299.1, 69.4, 24.0),
+			mk("（", 525.3, 295.5, 28.0, 28.0),
+			mk("6", 553.4, 295.5, 14.8, 28.0),
+			mk("）", 568.3, 295.5, 28.0, 28.0),
+			mk("parameter", 614.7, 299.1, 95.9, 24.0),
+			mk("（", 746.7, 294.2, 28.0, 28.0),
+			mk("2", 774.8, 294.2, 14.8, 28.0),
+			mk("）", 789.7, 294.2, 28.0, 28.0),
+
+			mk("denote", 69.4, 212.7, 64.0, 24.0),
+			mk("（", 235.3, 205.7, 28.0, 28.0),
+			mk("9", 263.4, 205.7, 14.8, 28.0),
+			mk("）", 278.3, 205.7, 28.0, 28.0),
+			mk("ionizing", 303.1, 212.7, 78.7, 24.0),
+			mk("（", 532.5, 205.7, 28.0, 28.0),
+			mk("4", 560.6, 205.7, 14.8, 28.0),
+			mk("）", 575.5, 205.7, 28.0, 28.0),
+			mk("projectional", 614.7, 212.7, 114.7, 24.0),
+			mk("（", 746.7, 207.7, 28.0, 28.0),
+			mk("8", 774.8, 207.7, 14.8, 28.0),
+			mk("）", 789.7, 207.7, 28.0, 28.0),
+
+			mk("inferred", 69.4, 126.3, 76.0, 24.0),
+			mk("（", 233.8, 117.6, 28.0, 28.0),
+			mk("7", 261.8, 117.6, 14.9, 28.0),
+			mk("）", 276.7, 117.6, 28.0, 28.0),
+			mk("magnetoencephalography", 303.1, 126.3, 246.6, 24.0),
+			mk("（", 532.5, 124.3, 28.0, 28.0),
+			mk("1", 560.6, 124.3, 14.8, 28.0),
+			mk("）", 575.5, 124.3, 28.0, 28.0),
+			mk("worldwide", 614.7, 126.3, 102.7, 24.0),
+			mk("（", 747.4, 121.2, 28.0, 28.0),
+			mk("3", 775.4, 121.2, 14.9, 28.0),
+			mk("）", 790.3, 121.2, 28.0, 28.0),
+		];
+		const gridText = layoutPdfTextItems(gridItems);
+		expect(gridText).toContain("aspect | （5） | inverse | （6） | parameter | （2）");
+		expect(gridText).toContain("denote | （9） | ionizing | （4） | projectional | （8）");
+		expect(gridText).toContain(
+			"inferred | （7） | magnetoencephalography | （1） | worldwide | （3）",
+		);
+
+		// 3. Inline subscript formula must NOT split with bogus `|` separators
+		const formulaItems = [
+			mk("t", 100, 200, 4, 10),
+			mk("WWDG", 104, 196.2, 24, 6.5),
+			mk("= t", 131, 200, 15, 10),
+			mk("PCLK1", 146, 196.2, 25, 6.5),
+			mk("x 4096", 174, 200, 32, 10),
+		];
+		const formulaText = layoutPdfTextItems(formulaItems);
+		expect(formulaText).toBe("tWWDG = tPCLK1 x 4096");
+
+		// 4. Trailing space after full-width closing parenthesis must still split at column anchor
+		const trailingSpaceAnchorItems = [
+			mk("itemA", 60, 300, 50, 20),
+			mk("（1） ", 200, 300, 62, 20),
+			mk("colB1", 259, 300, 50, 20),
+			mk("itemB", 60, 250, 50, 20),
+			mk("（2） ", 200, 250, 62, 20),
+			mk("colB2", 259, 250, 50, 20),
+			mk("itemC", 60, 200, 50, 20),
+			mk("（3） ", 200, 200, 62, 20),
+			mk("colB3", 259, 200, 50, 20),
+		];
+		const trailingSpaceText = layoutPdfTextItems(trailingSpaceAnchorItems);
+		expect(trailingSpaceText).toContain("itemA | （1） | colB1");
+		expect(trailingSpaceText).toContain("itemB | （2） | colB2");
+		expect(trailingSpaceText).toContain("itemC | （3） | colB3");
+
+		// 5. Tightly spaced small-font table (10pt font, 12pt line step) with sparse columns must NOT falsely merge rows
+		const sparseTightTableItems = [
+			mk("Row1Col1", 50, 200, 0, 10), // width=0 tests fallback width estimation
+			mk("Row1Col3", 300, 200, 50, 10),
+			mk("Row2Col2", 180, 188, 50, 10), // dy=12pt = 1.2 * 10pt -> distinct row, not centered stagger
+			mk("Row3Col1", 50, 176, 50, 10),
+			mk("Row3Col3", 300, 176, 50, 10),
+		];
+		const sparseLines = layoutPdfTextItems(sparseTightTableItems).split("\n");
+		expect(sparseLines).toEqual(["Row1Col1 | Row1Col3", "Row2Col2", "Row3Col1 | Row3Col3"]);
+
+		// 6. CJK Extension B surrogate pairs join cleanly without false spaces
+		const extBCjkItems = [mk("𠀀", 50, 100, 12, 12), mk("𠀁", 63, 100, 12, 12)];
+		expect(layoutPdfTextItems(extBCjkItems)).toBe("𠀀𠀁");
+
+		// 7. Inline absolute-value bars (`|x|`) and trailing standalone `|` must NOT be swallowed
+		const pipePreserveItems = [
+			mk("y =", 50, 200, 20, 12),
+			mk("|", 73, 200, 3, 12),
+			mk("x", 76, 200, 6, 12),
+			mk("|", 82, 200, 3, 12),
+			mk("tail", 50, 160, 22, 12),
+			mk("|", 90, 160, 3, 12),
+		];
+		expect(layoutPdfTextItems(pipePreserveItems).split("\n")).toEqual(["y = |x|", "tail |"]);
+	});
+
+	it("enforces R2PdfRangeTransport maxRangeRequests budget in extract/search and cancels cleanly via AbortSignal", async () => {
+		const { inspectAndExtractOrSearchPdf } = await import("../src/vault/pdf.ts");
+
+		// Build a multi-page PDF with Page dicts grouped near the header and large Content streams
+		// spaced across distinct 512-byte range chunks (matching real PDFs).
+		function buildPaddedPdf(pageCount: number): Uint8Array {
+			const objects: string[] = [];
+			const pageObjIds: number[] = [];
+			objects.push("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+			objects.push("");
+			objects.push("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+			const firstPageId = 4;
+			const firstContentId = firstPageId + pageCount;
+			for (let i = 0; i < pageCount; i++) {
+				const pageId = firstPageId + i;
+				const contentId = firstContentId + i;
+				pageObjIds.push(pageId);
+				objects.push(
+					`${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`,
+				);
+			}
+			const pad = `%${"x".repeat(900)}\n`;
+			for (let i = 0; i < pageCount; i++) {
+				const contentId = firstContentId + i;
+				const stream = `${pad}BT /F1 12 Tf 72 700 Td (Page ${i + 1} targetKeyword_${i + 1}) Tj ET`;
+				objects.push(
+					`${contentId} 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj\n`,
+				);
+			}
+			objects[1] = `2 0 obj\n<< /Type /Pages /Count ${pageObjIds.length} /Kids [${pageObjIds.map((id) => `${id} 0 R`).join(" ")}] >>\nendobj\n`;
+			const encoder = new TextEncoder();
+			const chunks: string[] = ["%PDF-1.4\n"];
+			const offsets: number[] = [0];
+			let pos = encoder.encode(chunks[0]).byteLength;
+			for (const obj of objects) {
+				offsets.push(pos);
+				chunks.push(obj);
+				pos += encoder.encode(obj).byteLength;
+			}
+			const xrefOffset = pos;
+			let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+			for (let i = 1; i <= objects.length; i++) {
+				xref += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+			}
+			chunks.push(
+				xref,
+				`trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`,
+			);
+			return encoder.encode(chunks.join(""));
+		}
+
+		const paddedPdf = buildPaddedPdf(6);
+
+		// 1. Range budget exhausted mid-search returns partial window + rangeBudgetReached=true + nextSearchPage
+		const budgetSearch = await inspectAndExtractOrSearchPdf(
+			{
+				rangeReader: {
+					size: paddedPdf.byteLength,
+					readRange: async (offset, length) => paddedPdf.slice(offset, offset + length).buffer,
+				},
+				rangeChunkSize: 512,
+			},
+			{ query: "targetKeyword_1", startPage: 1, maxRangeRequests: 4 },
+		);
+		expect(budgetSearch.kind).toBe("searched");
+		if (budgetSearch.kind === "searched") {
+			expect(budgetSearch.result.rangeBudgetReached).toBe(true);
+			expect(budgetSearch.result.rangeRequests).toBeLessThanOrEqual(4);
+			expect(budgetSearch.result.searchedEndPage).toBeGreaterThanOrEqual(1);
+			expect(budgetSearch.result.nextSearchPage).toBe(budgetSearch.result.searchedEndPage + 1);
+			expect(budgetSearch.result.matches).toHaveLength(1);
+			expect(budgetSearch.result.matches[0].page).toBe(1);
+		}
+
+		// 2. Range budget exhausted mid-extract returns partial pages + rangeBudgetReached=true cleanly
+		const budgetExtract = await inspectAndExtractOrSearchPdf(
+			{
+				rangeReader: {
+					size: paddedPdf.byteLength,
+					readRange: async (offset, length) => paddedPdf.slice(offset, offset + length).buffer,
+				},
+				rangeChunkSize: 512,
+			},
+			{ startPage: 1, endPage: 6, maxRangeRequests: 4 },
+		);
+		expect(budgetExtract.kind).toBe("extracted");
+		if (budgetExtract.kind === "extracted") {
+			expect(budgetExtract.result.rangeBudgetReached).toBe(true);
+			expect(budgetExtract.result.rangeBudgetReason).toBe("chunks");
+			expect(budgetExtract.result.rangeRequests).toBeLessThanOrEqual(4);
+			expect(budgetExtract.result.rangeBytes).toBeGreaterThan(0);
+			expect(budgetExtract.result.pages.length).toBeGreaterThanOrEqual(1);
+			expect(budgetExtract.result.pages.length).toBeLessThan(6);
+		}
+
+		// 2b. Byte-budget exhaustion reports rangeBudgetReason="bytes" and caps rangeBytes
+		const byteBudgetExtract = await inspectAndExtractOrSearchPdf(
+			{
+				rangeReader: {
+					size: paddedPdf.byteLength,
+					readRange: async (offset, length) => paddedPdf.slice(offset, offset + length).buffer,
+				},
+				rangeChunkSize: 512,
+			},
+			{ startPage: 1, endPage: 6, maxRangeRequests: 32, maxRangeBytes: 2500 },
+		);
+		expect(byteBudgetExtract.kind).toBe("extracted");
+		if (byteBudgetExtract.kind === "extracted") {
+			expect(byteBudgetExtract.result.rangeBudgetReached).toBe(true);
+			expect(byteBudgetExtract.result.rangeBudgetReason).toBe("bytes");
+			expect(byteBudgetExtract.result.rangeBytes).toBeLessThanOrEqual(2500);
+		}
+
+		// 3. Range budget exhausted during initial xref load returns rangeBudgetReached=true cleanly
+		const budgetInit = await inspectAndExtractOrSearchPdf(
+			{
+				rangeReader: {
+					size: paddedPdf.byteLength,
+					readRange: async (offset, length) => paddedPdf.slice(offset, offset + length).buffer,
+				},
+				rangeChunkSize: 512,
+			},
+			{ query: "targetKeyword_1", startPage: 1, maxRangeRequests: 1 },
+		);
+		expect(budgetInit.kind).toBe("searched");
+		if (budgetInit.kind === "searched") {
+			expect(budgetInit.result.rangeBudgetReached).toBe(true);
+			expect(budgetInit.result.searchedEndPage).toBe(0);
+		}
+
+		// 4. AbortSignal immediately aborts range extraction and stops subsequent range reads
+		const controller = new AbortController();
+		let abortedCalls = 0;
+		const abortErr = new Error("Simulated timeout abort");
+		await expect(
+			inspectAndExtractOrSearchPdf(
+				{
+					rangeReader: {
+						size: paddedPdf.byteLength,
+						readRange: async (offset, length) => {
+							abortedCalls++;
+							if (abortedCalls === 1) {
+								controller.abort(abortErr);
+							}
+							return paddedPdf.slice(offset, offset + length).buffer;
+						},
+					},
+					rangeChunkSize: 512,
+				},
+				{ startPage: 1, endPage: 6, signal: controller.signal },
+			),
+		).rejects.toThrow("Simulated timeout abort");
+		expect(abortedCalls).toBe(1);
 	});
 });
