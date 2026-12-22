@@ -498,11 +498,14 @@ export class CloudSyncApiClient implements SyncTransport {
 
 	async issueWsTicket(): Promise<string> {
 		const baseUrl = this.getBaseUrl();
-		const res = await requestWithRetry({
-			url: `${baseUrl}/sync/ws-ticket`,
-			method: "POST",
-			headers: this.authHeaders(),
-		});
+		const res = await requestWithRetry(
+			{
+				url: `${baseUrl}/sync/ws-ticket`,
+				method: "POST",
+				headers: this.authHeaders(),
+			},
+			0,
+		);
 		if (res.status < 200 || res.status >= 300) {
 			throw new Error(`Issue WS ticket failed (${res.status}): ${truncateErrorText(res.text)}`);
 		}

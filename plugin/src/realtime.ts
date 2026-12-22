@@ -155,6 +155,21 @@ export class RealtimeSyncClient {
 		this.clearTimers();
 		this.setState("connecting");
 		this.connectingPromise = true;
+		this.connectTimer = window.setTimeout(() => {
+			this.connectTimer = null;
+			if (this.stopped || attemptSeq !== this.connectSeq || !this.connectingPromise) return;
+			this.connectSeq++;
+			this.connectingPromise = false;
+			this.options.onLog?.(
+				tr(
+					"[实时通道] 获取 WebSocket 票据超时，正在重连...",
+					"[Realtime] WebSocket ticket request timed out; reconnecting...",
+				),
+				"warn",
+			);
+			this.setState("disconnected", { code: 4002, wasClean: false, reason: "Ticket timeout" });
+			this.scheduleReconnect();
+		}, CONNECT_TIMEOUT_MS);
 
 		void this.openWithTicket(attemptSeq, cfg);
 	}
@@ -167,20 +182,24 @@ export class RealtimeSyncClient {
 		try {
 			ticket = await this.options.getTicket();
 		} catch (err) {
+			if (attemptSeq !== this.connectSeq) return;
+			this.clearConnectTimer();
 			this.connectingPromise = false;
-			if (this.stopped || attemptSeq !== this.connectSeq) return;
+			if (this.stopped) return;
 			const msg = err instanceof Error ? err.message : String(err);
 			this.options.onLog?.(
 				tr(`获取实时 WS 票据失败：${msg}`, `Realtime WS ticket error: ${msg}`),
 				"warn",
 			);
-			this.setState("disconnected");
+			this.setState("disconnected", { reason: msg });
 			this.scheduleReconnect();
 			return;
 		}
 
+		if (attemptSeq !== this.connectSeq) return;
+		this.clearConnectTimer();
 		this.connectingPromise = false;
-		if (this.stopped || attemptSeq !== this.connectSeq) return;
+		if (this.stopped) return;
 
 		const latestCfg = this.options.getConfig() ?? cfg;
 		let wsBase: string;
@@ -312,7 +331,7 @@ export class RealtimeSyncClient {
 		}, delay);
 	}
 
-	reconnectNow(): void {
+	reconnectNow(force = false): void {
 		if (this.stopped) return;
 		this.backoffMs = INITIAL_RECONNECT_MS;
 		if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -323,6 +342,22 @@ export class RealtimeSyncClient {
 		if (this.reconnectTimer !== null) {
 			window.clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;
+		}
+		if (force) {
+			this.connectSeq++;
+			this.connectingPromise = false;
+			if (this.ws) {
+				const staleSocket = this.ws;
+				this.ws = null;
+				try {
+					staleSocket.close(1000, "Reconnect requested");
+				} catch {
+					// Ignore close error on stale socket
+				}
+			}
+			this.clearTimers();
+			this.connect();
+			return;
 		}
 		if (
 			!this.connectingPromise &&

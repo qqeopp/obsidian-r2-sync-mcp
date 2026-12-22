@@ -131,6 +131,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 	private realtimeRefreshTimer: number | null = null;
 	private realtimeDisconnectLogTimer: number | null = null;
 	private realtimeDisconnectLogged = false;
+	private realtimeConnectFailureLogged = false;
 	private recentRealtimeDisconnects: number[] = [];
 	private lastQuota: R2UsageInfo | null = null;
 	private quotaInFlight: Promise<R2UsageInfo | null> | null = null;
@@ -290,7 +291,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		this.registerDomEvent(window, "focus", triggerFocusSync);
 		this.registerDomEvent(window, "online", () => {
 			if (this.pluginUnloaded) return;
-			this.realtime?.reconnectNow();
+			this.realtime?.reconnectNow(true);
 			triggerFocusSync();
 		});
 		this.registerDomEvent(activeDocument, "visibilitychange", () => {
@@ -732,7 +733,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		return this.realtimeState;
 	}
 
-	refreshRealtimeConnection(): void {
+	refreshRealtimeConnection(forceReconnect = false): void {
 		if (this.pluginUnloaded) return;
 		if (this.realtimeRefreshTimer !== null) {
 			window.clearTimeout(this.realtimeRefreshTimer);
@@ -748,6 +749,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		if (!enabled) {
 			this.clearRealtimeDisconnectLogTimer();
 			this.realtimeDisconnectLogged = false;
+			this.realtimeConnectFailureLogged = false;
 			this.recentRealtimeDisconnects = [];
 			this.realtime?.disconnect();
 			this.realtime = null;
@@ -772,12 +774,15 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		if (this.realtime && this.lastRealtimeConfigKey !== cfgKey) {
 			this.clearRealtimeDisconnectLogTimer();
 			this.realtimeDisconnectLogged = false;
+			this.realtimeConnectFailureLogged = false;
 			this.recentRealtimeDisconnects = [];
 			this.realtime.disconnect();
 			this.realtime = null;
 		}
 
+		let created = false;
 		if (!this.realtime) {
+			created = true;
 			this.lastRealtimeConfigKey = cfgKey;
 			this.realtime = new RealtimeSyncClient({
 				getConfig: () =>
@@ -819,6 +824,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 					this.realtimeState = state;
 					if (state === "connected") {
 						this.clearRealtimeDisconnectLogTimer();
+						this.realtimeConnectFailureLogged = false;
 						if (meta?.reconnected) {
 							if (this.realtimeDisconnectLogged) {
 								this.appendLog(
@@ -875,6 +881,23 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 								);
 							}, REALTIME_DISCONNECT_LOG_DELAY_MS);
 						}
+					} else if (
+						state === "disconnected" &&
+						prevState === "connecting" &&
+						meta?.code !== undefined &&
+						meta.code !== 4001 &&
+						meta.code !== 4002 &&
+						!this.realtimeConnectFailureLogged
+					) {
+						this.realtimeConnectFailureLogged = true;
+						const reasonPart = meta.reason ? `: ${meta.reason}` : "";
+						this.appendLog(
+							"warn",
+							tr(
+								`[实时通道] WebSocket 连接失败 (code=${meta.code}${reasonPart})，稍后自动重试。`,
+								`[Realtime] WebSocket connection failed (code=${meta.code}${reasonPart}); retrying...`,
+							),
+						);
 					}
 					this.notifyStatusListeners();
 				},
@@ -884,7 +907,12 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			});
 		}
 
-		this.realtime.connect();
+		if (!created && forceReconnect) {
+			this.realtimeConnectFailureLogged = false;
+			this.realtime.reconnectNow(true);
+		} else {
+			this.realtime.connect();
+		}
 	}
 
 	private createApiClient(): CloudSyncApiClient {
@@ -1555,6 +1583,9 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				5000,
 			);
 			void this.refreshR2Usage(false, false);
+			if (this.settings.realtimeSyncEnabled && !this.settings.autoSyncPaused) {
+				this.refreshRealtimeConnection(true);
+			}
 		} catch (err) {
 			checkingNotice.hide();
 			if (this.pluginUnloaded) return;

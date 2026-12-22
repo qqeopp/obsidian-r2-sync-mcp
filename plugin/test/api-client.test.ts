@@ -354,4 +354,96 @@ describe("CloudSyncApiClient and RealtimeSyncClient security", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it("times out stalled WS ticket requests and lets reconnectNow(true) break out of stuck connecting attempts", async () => {
+		vi.useFakeTimers();
+		try {
+			const sockets: Array<{
+				url: string;
+				readyState: number;
+				closedWith: Array<{ code?: number; reason?: string }>;
+				emit: (event: string, payload?: unknown) => void;
+			}> = [];
+			class FakeSocket {
+				static CONNECTING = 0;
+				static OPEN = 1;
+				static CLOSING = 2;
+				static CLOSED = 3;
+				readyState = FakeSocket.CONNECTING;
+				closedWith: Array<{ code?: number; reason?: string }> = [];
+				private listeners = new Map<string, Array<(ev?: unknown) => void>>();
+				constructor(public url: string) {
+					sockets.push(this);
+				}
+				addEventListener(event: string, cb: (ev?: unknown) => void) {
+					const list = this.listeners.get(event) ?? [];
+					list.push(cb);
+					this.listeners.set(event, list);
+				}
+				emit(event: string, payload?: unknown) {
+					for (const cb of this.listeners.get(event) ?? []) cb(payload);
+				}
+				send() {}
+				close(code?: number, reason?: string) {
+					this.readyState = FakeSocket.CLOSED;
+					this.closedWith.push({ code, reason });
+				}
+			}
+			vi.stubGlobal("WebSocket", FakeSocket);
+
+			const ticketResolvers: Array<(ticket: string) => void> = [];
+			const stateEvents: Array<{ state: RealtimeState; meta?: RealtimeStateMeta }> = [];
+			const client = new RealtimeSyncClient({
+				getConfig: () => ({ serverUrl: "https://sync.example.com", deviceId: "dev-1" }),
+				getTicket: () =>
+					new Promise<string>((resolve) => {
+						ticketResolvers.push(resolve);
+					}),
+				getLastSeq: () => 0,
+				onRemoteChange: () => {},
+				onStateChange: (state, meta) => stateEvents.push({ state, meta }),
+			});
+
+			// 1. Stalled ticket request times out after CONNECT_TIMEOUT_MS (code 4002) and ignores late resolution
+			client.connect();
+			expect(client.getState()).toBe("connecting");
+			expect(ticketResolvers).toHaveLength(1);
+			await vi.advanceTimersByTimeAsync(CONNECT_TIMEOUT_MS);
+			expect(stateEvents.at(-1)).toMatchObject({ state: "disconnected", meta: { code: 4002 } });
+			ticketResolvers[0]?.("stale-ticket-1");
+			await Promise.resolve();
+			expect(sockets).toHaveLength(0);
+
+			// 2. reconnectNow(true) breaks out of a newly stalled ticket request immediately
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(ticketResolvers).toHaveLength(2);
+			expect(client.getState()).toBe("connecting");
+			client.reconnectNow(true);
+			expect(ticketResolvers).toHaveLength(3);
+			ticketResolvers[1]?.("stale-ticket-2");
+			await Promise.resolve();
+			expect(sockets).toHaveLength(0);
+			ticketResolvers[2]?.("fresh-ticket-3");
+			await Promise.resolve();
+			expect(sockets).toHaveLength(1);
+			expect(sockets[0]?.url).toContain("ticket=fresh-ticket-3");
+
+			// 3. reconnectNow(true) also replaces a stalled CONNECTING WebSocket immediately
+			const stalledSock = sockets[0]!;
+			client.reconnectNow(true);
+			expect(stalledSock.closedWith[0]?.code).toBe(1000);
+			expect(ticketResolvers).toHaveLength(4);
+			ticketResolvers[3]?.("fresh-ticket-4");
+			await Promise.resolve();
+			expect(sockets).toHaveLength(2);
+			const activeSock = sockets[1]!;
+			activeSock.readyState = FakeSocket.OPEN;
+			activeSock.emit("open");
+			expect(client.getState()).toBe("connected");
+
+			client.disconnect();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
