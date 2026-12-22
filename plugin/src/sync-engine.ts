@@ -145,6 +145,15 @@ export interface SyncProgressEvent {
 	stats: SyncStats;
 }
 
+export interface SyncTransferEvent {
+	state: "start" | "progress" | "end";
+	direction: "upload" | "download";
+	path: string;
+	sizeBytes: number;
+	chunkCurrent?: number;
+	chunkTotal?: number;
+}
+
 const PROTECTED_SHORT_ALIAS_REGEX = /^(?:obsidi~\d+|trash~\d+|_versi~\d+)$/i;
 
 const MASS_DELETE_MIN_TRACKED = 10;
@@ -320,6 +329,7 @@ export class SyncEngine {
 			onQuotaExceeded?: () => void;
 			onProgress?: (state: SyncState) => Promise<void> | void;
 			onStatus?: (event: SyncProgressEvent) => void;
+			onTransfer?: (event: SyncTransferEvent) => void;
 			onLog?: (msg: string, level?: SyncLogLevel) => void;
 		},
 	) {}
@@ -359,6 +369,82 @@ export class SyncEngine {
 			chunkTotal,
 			stats: { ...stats, errors: [...stats.errors] },
 		});
+	}
+
+	private downloadWithTracking(
+		path: string,
+		options?: {
+			expectedSize?: number;
+			expectedSha256?: string;
+			onChunkProgress?: ChunkProgressCallback;
+		},
+	): Promise<ArrayBuffer> {
+		const sizeBytes = options?.expectedSize ?? 0;
+		const onTransfer = this.options.onTransfer;
+		if (!onTransfer) {
+			return this.transport.downloadFile(path, options);
+		}
+		onTransfer({ state: "start", direction: "download", path, sizeBytes });
+		const innerProgress = options?.onChunkProgress;
+		const wrappedOptions = {
+			...options,
+			onChunkProgress: (done: number, total: number) => {
+				innerProgress?.(done, total);
+				onTransfer({
+					state: "progress",
+					direction: "download",
+					path,
+					sizeBytes,
+					chunkCurrent: done,
+					chunkTotal: total,
+				});
+			},
+		};
+		try {
+			return this.transport.downloadFile(path, wrappedOptions).finally(() => {
+				onTransfer({ state: "end", direction: "download", path, sizeBytes });
+			});
+		} catch (err) {
+			onTransfer({ state: "end", direction: "download", path, sizeBytes });
+			throw err;
+		}
+	}
+
+	private uploadWithTracking(
+		path: string,
+		data: ArrayBuffer,
+		baseVersion?: number,
+		options?: { sha256?: string; onChunkProgress?: ChunkProgressCallback },
+	): Promise<PutFileResult> {
+		const sizeBytes = data.byteLength;
+		const onTransfer = this.options.onTransfer;
+		if (!onTransfer) {
+			return this.transport.putFile(path, data, baseVersion, options);
+		}
+		onTransfer({ state: "start", direction: "upload", path, sizeBytes });
+		const innerProgress = options?.onChunkProgress;
+		const wrappedOptions = {
+			...options,
+			onChunkProgress: (done: number, total: number) => {
+				innerProgress?.(done, total);
+				onTransfer({
+					state: "progress",
+					direction: "upload",
+					path,
+					sizeBytes,
+					chunkCurrent: done,
+					chunkTotal: total,
+				});
+			},
+		};
+		try {
+			return this.transport.putFile(path, data, baseVersion, wrappedOptions).finally(() => {
+				onTransfer({ state: "end", direction: "upload", path, sizeBytes });
+			});
+		} catch (err) {
+			onTransfer({ state: "end", direction: "upload", path, sizeBytes });
+			throw err;
+		}
 	}
 
 	private async checkpoint(state: SyncState): Promise<void> {
@@ -423,7 +509,7 @@ export class SyncEngine {
 		const mergedSha = await sha256Hex(mergedBuf);
 		let putRes: PutFileResult;
 		try {
-			putRes = await this.transport.putFile(input.path, mergedBuf, input.remoteVersion, {
+			putRes = await this.uploadWithTracking(input.path, mergedBuf, input.remoteVersion, {
 				sha256: mergedSha,
 			});
 		} catch (err) {
@@ -659,7 +745,7 @@ export class SyncEngine {
 					if (prev && change.version <= prev.version) {
 						return;
 					}
-					const data = await this.transport.downloadFile(change.path, {
+					const data = await this.downloadWithTracking(change.path, {
 						expectedSize: change.size,
 						expectedSha256: change.sha256,
 						onChunkProgress: onPullChunk,
@@ -727,7 +813,7 @@ export class SyncEngine {
 
 				if (prev && localHash === prev.sha256) {
 					const preDownloadStat = st ?? (await this.getLocalStat(change.path));
-					const data = await this.transport.downloadFile(change.path, {
+					const data = await this.downloadWithTracking(change.path, {
 						expectedSize: change.size,
 						expectedSha256: change.sha256,
 						onChunkProgress: onPullChunk,
@@ -810,7 +896,7 @@ export class SyncEngine {
 				if (localBytes === null) {
 					localBytes = await this.vault.readBinary(change.path);
 				}
-				const remoteData = await this.transport.downloadFile(change.path, {
+				const remoteData = await this.downloadWithTracking(change.path, {
 					expectedSize: change.size,
 					expectedSha256: change.sha256,
 					onChunkProgress: onPullChunk,
@@ -1256,7 +1342,7 @@ export class SyncEngine {
 				const baseVersion = prev ? prev.version : 0;
 				let putPromise: Promise<PutFileResult>;
 				try {
-					putPromise = this.transport.putFile(localPath, bytes, baseVersion, {
+					putPromise = this.uploadWithTracking(localPath, bytes, baseVersion, {
 						sha256: localHash,
 						onChunkProgress: (done, total) => {
 							this.emitStatus("pushing", currentPushIndex, pushTotal, stats, localPath, done, total);
@@ -1299,7 +1385,7 @@ export class SyncEngine {
 							return;
 						}
 						const expectedSize = putRes.current.size;
-						const remoteData = await this.transport.downloadFile(localPath, {
+						const remoteData = await this.downloadWithTracking(localPath, {
 							expectedSize,
 							expectedSha256: putRes.current.sha256,
 							onChunkProgress: (done, total) => {

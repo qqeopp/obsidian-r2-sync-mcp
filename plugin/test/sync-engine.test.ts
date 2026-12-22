@@ -16,6 +16,7 @@ import {
 	type SyncLogLevel,
 	type SyncProgressEvent,
 	type SyncState,
+	type SyncTransferEvent,
 	type SyncTransport,
 	type SyncVaultIO,
 } from "../src/sync-engine";
@@ -1162,5 +1163,72 @@ describe("SyncEngine", () => {
 		const res = await engine.runSync({ lastSeq: 0, syncedFiles: {} });
 		expect(res.stats.pulled).toBe(0);
 		expect(checkpoints).toBe(0);
+	});
+
+	it("emits onTransfer start/progress/end for actual uploads and downloads, skips unchanged files, and ends cleanly on failure", async () => {
+		const server = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.seed("Docs/big.pdf", "A".repeat(4096), 1000);
+
+		const events: SyncTransferEvent[] = [];
+		const origPut = server.putFile.bind(server);
+		server.putFile = async (path, data, baseVersion, options) => {
+			options?.onChunkProgress?.(1, 2);
+			return origPut(path, data, baseVersion, options);
+		};
+
+		const engine = new SyncEngine(vault, server, {
+			deviceId: "dev-a",
+			ignoredPaths: [],
+			onTransfer: (ev) => events.push(ev),
+		});
+
+		// 1. Upload emits start -> progress -> end with exact sizeBytes
+		const first = await engine.runSync({ lastSeq: 0, syncedFiles: {} });
+		expect(events).toEqual([
+			{ state: "start", direction: "upload", path: "Docs/big.pdf", sizeBytes: 4096 },
+			{
+				state: "progress",
+				direction: "upload",
+				path: "Docs/big.pdf",
+				sizeBytes: 4096,
+				chunkCurrent: 1,
+				chunkTotal: 2,
+			},
+			{ state: "end", direction: "upload", path: "Docs/big.pdf", sizeBytes: 4096 },
+		]);
+
+		// 2. Re-sync with unchanged file must NOT emit any transfer events
+		events.length = 0;
+		await engine.runSync(first.nextState);
+		expect(events).toEqual([]);
+
+		// 3. Remote update triggers download start -> end, and failed download still emits end
+		await server.applyRemote("Docs/big.pdf", "B".repeat(8192));
+		const origDownload = server.downloadFile.bind(server);
+		let failOnce = true;
+		server.downloadFile = async (path, options) => {
+			if (failOnce) {
+				failOnce = false;
+				throw new Error("Simulated transient download error");
+			}
+			return origDownload(path, options);
+		};
+
+		events.length = 0;
+		const failedPull = await engine.runSync(first.nextState);
+		expect(failedPull.stats.errors).toHaveLength(1);
+		expect(events).toEqual([
+			{ state: "start", direction: "download", path: "Docs/big.pdf", sizeBytes: 8192 },
+			{ state: "end", direction: "download", path: "Docs/big.pdf", sizeBytes: 8192 },
+		]);
+
+		events.length = 0;
+		const okPull = await engine.runSync(failedPull.nextState);
+		expect(okPull.stats.pulled).toBe(1);
+		expect(events).toEqual([
+			{ state: "start", direction: "download", path: "Docs/big.pdf", sizeBytes: 8192 },
+			{ state: "end", direction: "download", path: "Docs/big.pdf", sizeBytes: 8192 },
+		]);
 	});
 });

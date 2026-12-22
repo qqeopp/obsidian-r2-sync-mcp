@@ -23,6 +23,7 @@ export interface CloudSyncSettings {
 	realtimeSyncEnabled: boolean;
 	syncOnEditDebounceSeconds: number;
 	autoSyncIntervalMinutes: number;
+	largeTransferNoticeMB: number;
 	maxFileSizeMB: number;
 	quotaGb: number;
 	quotaStopPercent: number;
@@ -48,6 +49,7 @@ export const DEFAULT_SETTINGS: CloudSyncSettings = {
 	realtimeSyncEnabled: true,
 	syncOnEditDebounceSeconds: 4,
 	autoSyncIntervalMinutes: 2,
+	largeTransferNoticeMB: 2,
 	maxFileSizeMB: 200,
 	quotaGb: 10,
 	quotaStopPercent: 95,
@@ -110,6 +112,14 @@ export function sanitizeLoadedSettings(
 				0,
 				120,
 			) ?? DEFAULT_SETTINGS.autoSyncIntervalMinutes,
+		largeTransferNoticeMB:
+			parseBoundedNumber(
+				toNumericString(rec.largeTransferNoticeMB, DEFAULT_SETTINGS.largeTransferNoticeMB),
+				DEFAULT_SETTINGS.largeTransferNoticeMB,
+				0,
+				500,
+				1,
+			) ?? DEFAULT_SETTINGS.largeTransferNoticeMB,
 		maxFileSizeMB:
 			parseBoundedInt(
 				toNumericString(rec.maxFileSizeMB, DEFAULT_SETTINGS.maxFileSizeMB),
@@ -341,6 +351,25 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			min: 0,
 			max: 120,
 			afterSave: () => this.plugin.restartPeriodicSync(),
+		});
+
+		this.addNumericSetting(containerEl, {
+			name: tr("大文件传输提示阈值 (MB)", "Large file transfer indicator (MB)"),
+			desc: tr(
+				"后台自动同步上传或下载不小于该体积的文件时，在右下角显示不显眼的进度小提示（默认 2 MB，0 关闭；秒传完成不会闪现）。",
+				"Show a subtle corner progress pill during background uploads or downloads at or above this size (default 2 MB, 0 disables; fast transfers do not flash).",
+			),
+			get: () => this.plugin.settings.largeTransferNoticeMB,
+			set: (v) => {
+				this.plugin.settings.largeTransferNoticeMB = v;
+			},
+			fallback: 2,
+			min: 0,
+			max: 500,
+			allowDecimal: true,
+			afterSave: () => {
+				this.plugin.refreshLargeTransferThreshold();
+			},
 		});
 
 		new Setting(containerEl)

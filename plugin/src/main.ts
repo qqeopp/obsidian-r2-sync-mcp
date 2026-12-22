@@ -4,6 +4,7 @@ import {
 	basenameOf,
 	formatClock,
 	formatDurationMs,
+	formatLargeTransferParts,
 	formatPhaseLabel,
 	formatQuotaBytes,
 	formatSyncSummaryParts,
@@ -30,6 +31,7 @@ import {
 	type SyncProgressEvent,
 	type SyncState,
 	type SyncStats,
+	type SyncTransferEvent,
 } from "./sync-engine";
 import { createObsidianVaultIO, InternalWriteTracker } from "./vault-io";
 
@@ -78,6 +80,16 @@ const REALTIME_DISCONNECT_LOG_DELAY_MS = 10_000;
 const REALTIME_DISCONNECT_BURST_WINDOW_MS = 5 * 60_000;
 const REALTIME_DISCONNECT_BURST_THRESHOLD = 3;
 const BLOCKED_QUOTA_REFRESH_MS = 60_000;
+const LARGE_TRANSFER_SHOW_DELAY_MS = 400;
+const LARGE_TRANSFER_HIDE_CLEANUP_MS = 250;
+
+interface ActiveLargeTransfer {
+	direction: "upload" | "download";
+	path: string;
+	sizeBytes: number;
+	chunkCurrent?: number;
+	chunkTotal?: number;
+}
 
 export default class ObsidianCloudSyncPlugin extends Plugin {
 	settings: CloudSyncSettings = { ...DEFAULT_SETTINGS };
@@ -114,6 +126,15 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 	private statusBarReminderUntil = 0;
 	private statusBarReminderTimer: number | null = null;
 	private quotaPolicyTimer: number | null = null;
+	private transferPillEl: HTMLElement | null = null;
+	private transferPillBtnEl: HTMLButtonElement | null = null;
+	private transferPillDirEl: HTMLElement | null = null;
+	private transferPillNameEl: HTMLElement | null = null;
+	private transferPillMetaEl: HTMLElement | null = null;
+	private activeLargeTransfers = new Map<string, ActiveLargeTransfer>();
+	private largeTransferShowTimer: number | null = null;
+	private largeTransferHideTimer: number | null = null;
+	private largeTransferVisible = false;
 	private saveQueue: Promise<void> = Promise.resolve();
 
 	private snapshot: SyncRunSnapshot = {
@@ -318,6 +339,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			window.clearTimeout(this.realtimeDisconnectLogTimer);
 			this.realtimeDisconnectLogTimer = null;
 		}
+		this.destroyLargeTransferIndicator();
 		this.pendingFollowUp = false;
 		this.pendingFollowUpReason = null;
 		this.pendingFollowUpQuiet = false;
@@ -935,6 +957,204 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		this.statusBarEl.setAttribute("aria-label", tr("点击立即同步", "Click to sync now"));
 	}
 
+	private ensureTransferPillElement(): boolean {
+		if (
+			this.transferPillEl &&
+			this.transferPillEl.isConnected &&
+			this.transferPillEl.ownerDocument === activeDocument
+		) {
+			return false;
+		}
+		this.transferPillEl?.remove();
+		const pill = activeDocument.body.createDiv({
+			cls: "cloud-sync-transfer-pill",
+			attr: {
+				role: "status",
+				"aria-live": "polite",
+			},
+		});
+		const btn = pill.createEl("button", {
+			cls: "cloud-sync-transfer-pill-btn",
+			attr: {
+				type: "button",
+				"aria-label": tr(
+					"大文件传输中，点击查看同步详情",
+					"Large file transferring, click to view sync status",
+				),
+			},
+		});
+		btn.disabled = true;
+		const iconEl = btn.createSpan({ cls: "cloud-sync-transfer-pill-icon is-spinning" });
+		setIcon(iconEl, "refresh-cw");
+		this.transferPillDirEl = btn.createSpan({ cls: "cloud-sync-transfer-pill-dir" });
+		this.transferPillNameEl = btn.createSpan({ cls: "cloud-sync-transfer-pill-name" });
+		this.transferPillMetaEl = btn.createSpan({ cls: "cloud-sync-transfer-pill-meta" });
+		btn.addEventListener("click", () => {
+			if (!this.pluginUnloaded) {
+				new SyncStatusModal(this.app, this).open();
+			}
+		});
+		this.transferPillEl = pill;
+		this.transferPillBtnEl = btn;
+		return true;
+	}
+
+	private renderLargeTransferPill(): void {
+		if (this.pluginUnloaded) return;
+		const firstEntry = this.activeLargeTransfers.values().next().value;
+		if (!firstEntry) {
+			this.hideLargeTransferIndicator();
+			return;
+		}
+		const created = this.ensureTransferPillElement();
+		if (this.largeTransferHideTimer !== null) {
+			window.clearTimeout(this.largeTransferHideTimer);
+			this.largeTransferHideTimer = null;
+		}
+		const parts = formatLargeTransferParts({
+			direction: firstEntry.direction,
+			path: firstEntry.path,
+			sizeBytes: firstEntry.sizeBytes,
+			chunkCurrent: firstEntry.chunkCurrent,
+			chunkTotal: firstEntry.chunkTotal,
+			extraCount: Math.max(0, this.activeLargeTransfers.size - 1),
+		});
+		this.transferPillDirEl?.setText(parts.arrow);
+		this.transferPillNameEl?.setText(parts.name);
+		this.transferPillMetaEl?.setText(parts.meta);
+		if (this.transferPillBtnEl) {
+			this.transferPillBtnEl.disabled = false;
+			this.transferPillBtnEl.setAttribute(
+				"aria-label",
+				tr(
+					`大文件传输中：${parts.name} ${parts.meta}，点击查看同步详情`,
+					`Transferring ${parts.name} ${parts.meta}, click to view sync status`,
+				),
+			);
+		}
+		if (created && this.transferPillEl) {
+			// Force layout reflow so the initial opacity/transform fade-in transition plays smoothly
+			void this.transferPillEl.offsetWidth;
+		}
+		this.transferPillEl?.toggleClass("is-visible", true);
+		this.largeTransferVisible = true;
+	}
+
+	private handleLargeTransferEvent(ev: SyncTransferEvent, manual: boolean): void {
+		if (this.pluginUnloaded || manual) return;
+		const thresholdMB = this.settings.largeTransferNoticeMB ?? 0;
+		const thresholdBytes = thresholdMB > 0 ? Math.round(thresholdMB * 1024 * 1024) : 0;
+		const key = `${ev.direction}:${ev.path}`;
+
+		if (ev.state === "end") {
+			if (!this.activeLargeTransfers.delete(key)) return;
+			if (this.activeLargeTransfers.size > 0) {
+				if (this.largeTransferVisible) {
+					this.renderLargeTransferPill();
+				}
+			} else {
+				this.hideLargeTransferIndicator();
+			}
+			return;
+		}
+
+		if (thresholdBytes <= 0 || ev.sizeBytes < thresholdBytes) {
+			return;
+		}
+
+		const existing = this.activeLargeTransfers.get(key);
+		if (ev.state === "start" || !existing) {
+			this.activeLargeTransfers.set(key, {
+				direction: ev.direction,
+				path: ev.path,
+				sizeBytes: ev.sizeBytes,
+				chunkCurrent: ev.chunkCurrent,
+				chunkTotal: ev.chunkTotal,
+			});
+		} else {
+			existing.chunkCurrent = ev.chunkCurrent;
+			existing.chunkTotal = ev.chunkTotal;
+		}
+
+		if (this.largeTransferVisible) {
+			this.renderLargeTransferPill();
+		} else if (this.largeTransferShowTimer === null) {
+			this.largeTransferShowTimer = window.setTimeout(() => {
+				this.largeTransferShowTimer = null;
+				if (!this.pluginUnloaded && this.activeLargeTransfers.size > 0) {
+					this.renderLargeTransferPill();
+				}
+			}, LARGE_TRANSFER_SHOW_DELAY_MS);
+		}
+	}
+
+	refreshLargeTransferThreshold(): void {
+		const thresholdMB = this.settings.largeTransferNoticeMB ?? 0;
+		const thresholdBytes = thresholdMB > 0 ? Math.round(thresholdMB * 1024 * 1024) : 0;
+		if (thresholdBytes <= 0) {
+			this.hideLargeTransferIndicator();
+			return;
+		}
+		for (const [key, entry] of this.activeLargeTransfers.entries()) {
+			if (entry.sizeBytes < thresholdBytes) {
+				this.activeLargeTransfers.delete(key);
+			}
+		}
+		if (this.activeLargeTransfers.size === 0) {
+			this.hideLargeTransferIndicator();
+		} else if (this.largeTransferVisible) {
+			this.renderLargeTransferPill();
+		}
+	}
+
+	hideLargeTransferIndicator(): void {
+		this.activeLargeTransfers.clear();
+		if (this.largeTransferShowTimer !== null) {
+			window.clearTimeout(this.largeTransferShowTimer);
+			this.largeTransferShowTimer = null;
+		}
+		this.largeTransferVisible = false;
+		if (this.transferPillBtnEl) {
+			this.transferPillBtnEl.disabled = true;
+		}
+		if (this.transferPillEl) {
+			this.transferPillEl.toggleClass("is-visible", false);
+			if (this.largeTransferHideTimer !== null) {
+				window.clearTimeout(this.largeTransferHideTimer);
+			}
+			this.largeTransferHideTimer = window.setTimeout(() => {
+				this.largeTransferHideTimer = null;
+				if (!this.largeTransferVisible) {
+					this.transferPillEl?.remove();
+					this.transferPillEl = null;
+					this.transferPillBtnEl = null;
+					this.transferPillDirEl = null;
+					this.transferPillNameEl = null;
+					this.transferPillMetaEl = null;
+				}
+			}, LARGE_TRANSFER_HIDE_CLEANUP_MS);
+		}
+	}
+
+	private destroyLargeTransferIndicator(): void {
+		this.activeLargeTransfers.clear();
+		if (this.largeTransferShowTimer !== null) {
+			window.clearTimeout(this.largeTransferShowTimer);
+			this.largeTransferShowTimer = null;
+		}
+		if (this.largeTransferHideTimer !== null) {
+			window.clearTimeout(this.largeTransferHideTimer);
+			this.largeTransferHideTimer = null;
+		}
+		this.largeTransferVisible = false;
+		this.transferPillEl?.remove();
+		this.transferPillEl = null;
+		this.transferPillBtnEl = null;
+		this.transferPillDirEl = null;
+		this.transferPillNameEl = null;
+		this.transferPillMetaEl = null;
+	}
+
 	private isConfigured(): boolean {
 		return Boolean(this.settings.serverUrl && this.settings.syncToken);
 	}
@@ -1260,6 +1480,9 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 					await this.savePluginData();
 				},
 				onStatus: updateProgress,
+				onTransfer: (ev) => {
+					this.handleLargeTransferEvent(ev, manual);
+				},
 				onLog: (msg, level = "info") => {
 					if (this.pluginUnloaded) return;
 					this.appendLog(level, msg);
@@ -1509,6 +1732,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			}
 			return false;
 		} finally {
+			this.hideLargeTransferIndicator();
 			this.syncing = false;
 			this.lastSyncFinishedAt = Date.now();
 			if (!this.pluginUnloaded) {

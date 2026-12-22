@@ -4,6 +4,8 @@ import {
 	evaluateSyncTokenStrength,
 	formatBytes,
 	formatDurationMs,
+	formatLargeTransferLabel,
+	formatLargeTransferParts,
 	formatLogTimestamp,
 	formatQuotaBytes,
 	formatSyncSummaryParts,
@@ -307,6 +309,7 @@ describe("plugin utilities, security validators, and VaultIO", () => {
 			realtimeSyncEnabled: true,
 			syncOnEditDebounceSeconds: 8,
 			autoSyncIntervalMinutes: 120,
+			largeTransferNoticeMB: 2,
 			maxFileSizeMB: 150,
 			quotaGb: 0.1,
 			quotaStopPercent: 90,
@@ -337,5 +340,46 @@ describe("plugin utilities, security validators, and VaultIO", () => {
 		expect(tracker.isInternalFile({ path: nfdPath, stat: { size: 3, mtime: 1234 } }, "write")).toBe(
 			true,
 		);
+	});
+
+	it("sanitizes largeTransferNoticeMB bounds and formats compact large-transfer pill labels", () => {
+		expect(sanitizeLoadedSettings({ largeTransferNoticeMB: 0 }).largeTransferNoticeMB).toBe(0);
+		expect(sanitizeLoadedSettings({ largeTransferNoticeMB: 1.56 }).largeTransferNoticeMB).toBe(1.6);
+		expect(sanitizeLoadedSettings({ largeTransferNoticeMB: 999 }).largeTransferNoticeMB).toBe(500);
+		expect(sanitizeLoadedSettings({ largeTransferNoticeMB: -4 }).largeTransferNoticeMB).toBe(0);
+		expect(sanitizeLoadedSettings({ largeTransferNoticeMB: "bad" }).largeTransferNoticeMB).toBe(2);
+
+		expect(
+			formatLargeTransferLabel({
+				direction: "upload",
+				path: "Slides/Lecture13.pdf",
+				sizeBytes: 3 * 1024 * 1024,
+				extraCount: 0,
+			}),
+		).toBe("↑ Lecture13.pdf · 3.00 MB");
+		expect(
+			formatLargeTransferParts({
+				direction: "download",
+				path: "文档/超长中文附件名称截断显示测试.pdf",
+				sizeBytes: Math.round(43.04 * 1024 * 1024),
+				chunkCurrent: 2,
+				chunkTotal: 5,
+				extraCount: 1,
+			}),
+		).toEqual({
+			arrow: "↓",
+			name: "超长中文附件名称截断显示测试.pdf",
+			meta: "· 43.04 MB (2/5) +1",
+		});
+		expect(
+			formatLargeTransferLabel({
+				direction: "download",
+				path: "Books/VeryLongTextbookFileNameForTestingTruncation.pdf",
+				sizeBytes: Math.round(20.33 * 1024 * 1024),
+				chunkCurrent: 2,
+				chunkTotal: 3,
+				extraCount: 1,
+			}),
+		).toBe("↓ VeryLongTextbookFileN… · 20.33 MB (2/3) +1");
 	});
 });

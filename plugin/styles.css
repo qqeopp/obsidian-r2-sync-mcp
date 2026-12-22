@@ -329,3 +329,94 @@
 .cloud-sync-quota-bar.is-danger {
 	background: var(--color-red, #ef4444);
 }
+
+.cloud-sync-transfer-pill {
+	position: fixed;
+	right: 14px;
+	bottom: 34px;
+	z-index: var(--layer-notice, 60);
+	max-width: min(300px, calc(100vw - 28px));
+	opacity: 0;
+	transform: translateY(4px);
+	pointer-events: none;
+	transition:
+		opacity 0.2s ease,
+		transform 0.2s ease;
+}
+
+.cloud-sync-transfer-pill.is-visible {
+	opacity: 0.88;
+	transform: translateY(0);
+	pointer-events: auto;
+}
+
+.cloud-sync-transfer-pill.is-visible:hover,
+.cloud-sync-transfer-pill.is-visible:focus-within {
+	opacity: 1;
+}
+
+.cloud-sync-transfer-pill-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	max-width: 100%;
+	height: auto;
+	margin: 0;
+	padding: 4px 10px;
+	border-radius: 999px;
+	background: var(--background-secondary);
+	border: 1px solid var(--background-modifier-border);
+	color: var(--text-muted);
+	font-size: 11.5px;
+	font-weight: 400;
+	line-height: 1.3;
+	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+	cursor: pointer;
+	user-select: none;
+	transition: color 0.15s ease;
+}
+
+.cloud-sync-transfer-pill-btn:hover,
+.cloud-sync-transfer-pill-btn:focus-visible {
+	background: var(--background-secondary);
+	color: var(--text-normal);
+}
+
+.cloud-sync-transfer-pill-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex-shrink: 0;
+	line-height: 1;
+}
+
+.cloud-sync-transfer-pill-icon svg {
+	width: 12px;
+	height: 12px;
+}
+
+.cloud-sync-transfer-pill-icon.is-spinning svg {
+	animation: cloud-sync-spin 1.2s linear infinite;
+}
+
+.cloud-sync-transfer-pill-dir {
+	flex-shrink: 0;
+}
+
+.cloud-sync-transfer-pill-name {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.cloud-sync-transfer-pill-meta {
+	flex-shrink: 0;
+	white-space: nowrap;
+}
+
+.is-mobile .cloud-sync-transfer-pill {
+	right: 12px;
+	bottom: calc(var(--safe-area-inset-bottom, 0px) + 56px);
+	max-width: min(260px, calc(100vw - 24px));
+}

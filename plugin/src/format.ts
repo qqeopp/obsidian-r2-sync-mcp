@@ -79,6 +79,40 @@ export function formatQuotaBytes(bytes: number): string {
 	return `${(bytes / (1000 * 1000 * 1000)).toFixed(2)} GB`;
 }
 
+export interface LargeTransferView {
+	direction: "upload" | "download";
+	path: string;
+	sizeBytes: number;
+	chunkCurrent?: number;
+	chunkTotal?: number;
+	extraCount: number;
+}
+
+export interface LargeTransferParts {
+	arrow: string;
+	name: string;
+	meta: string;
+}
+
+export function formatLargeTransferParts(view: LargeTransferView): LargeTransferParts {
+	const arrow = view.direction === "upload" ? "↑" : "↓";
+	const name = basenameOf(view.path);
+	const sizeText = formatBytes(view.sizeBytes);
+	const chunkText =
+		view.chunkTotal && view.chunkTotal > 0 ? ` (${view.chunkCurrent ?? 0}/${view.chunkTotal})` : "";
+	const moreText = view.extraCount > 0 ? ` +${view.extraCount}` : "";
+	return {
+		arrow,
+		name,
+		meta: `· ${sizeText}${chunkText}${moreText}`,
+	};
+}
+
+export function formatLargeTransferLabel(view: LargeTransferView): string {
+	const parts = formatLargeTransferParts(view);
+	return `${parts.arrow} ${truncateLabel(parts.name, 22)} ${parts.meta}`;
+}
+
 export function formatPhaseLabel(phase?: SyncProgressEvent["phase"]): string {
 	switch (phase) {
 		case "connecting":
