@@ -1,79 +1,74 @@
-# Cloudflare R2 Sync + Cloud Remote MCP
+# Cloudflare R2 Sync & Remote MCP
 
-**English** | [简体中文](./README.zh-CN.md)
+[![Release](https://img.shields.io/github/v/release/qqeopp/obsidian-r2-sync-mcp?style=flat-square)](https://github.com/qqeopp/obsidian-r2-sync-mcp/releases)
+[![Obsidian](https://img.shields.io/badge/obsidian-%3E%3D1.5.0-7c3aed?style=flat-square)](https://obsidian.md)
+[![License: MIT](https://img.shields.io/github/license/qqeopp/obsidian-r2-sync-mcp?style=flat-square)](./LICENSE)
 
-A self-hosted Obsidian multi-device sync plugin and cloud MCP server built on **Cloudflare Workers + R2**.  
-Supports desktop and mobile note syncing alongside a same-origin OAuth 2.1 Remote MCP endpoint for AI clients, built to run on Cloudflare's free 10 GB R2 storage and included free-tier quotas.
+**English** · [简体中文](./README.zh-CN.md)
+
+Self-hosted Obsidian sync plugin and same-origin OAuth 2.1 Remote MCP server deployed on Cloudflare Workers, R2, D1, and KV.
 
 > [!IMPORTANT]
-> **Back up your data**: Back up your local vault before enabling the plugin for the first time. Avoid running it alongside iCloud, OneDrive, or other third-party sync plugins on the same vault to prevent sync conflicts.
+> **Back up your vault**: Back up your local vault before enabling the plugin for the first time. Do not run it alongside iCloud, OneDrive, or other sync plugins on the same vault.
 >
-> **No end-to-end encryption (E2EE)**: Network traffic is encrypted via HTTPS / WSS, while files are stored **in plaintext** inside your own Cloudflare R2 bucket and D1 database.
+> **Storage model (no E2EE)**: Traffic is encrypted in transit via HTTPS / WSS, while files are stored **in plaintext** in your own Cloudflare R2 bucket and D1 database.
 
----
+## Components
 
-## Features
+| Directory | Role | Runtime / Target |
+| --- | --- | --- |
+| [`server/`](./server) | Sync HTTP/WebSocket API, OAuth 2.1 provider, and Remote MCP endpoint (`/mcp`) | Cloudflare Workers, R2, D1, KV, Durable Objects |
+| [`plugin/`](./plugin) | Obsidian plugin (`cloudflare-r2-sync`) | Obsidian `>= 1.5.0` (Desktop & Mobile) |
 
-- **Multi-device incremental & realtime sync**: Works across Windows, macOS, Linux, iOS, and Android (UI automatically follows Obsidian's English / Simplified Chinese language setting), with edit-debounced uploads, background polling, and WebSocket push notifications.
-- **Auto-merge & mass-delete guard**: Performs 3-way automatic merges for concurrent edits and saves conflict copies when needed; automatically pauses sync and asks for confirmation if a large batch deletion is detected.
-- **Cloud revision history**: Automatically archives previous versions before overwrites or deletes (merging rapid minor edits from the same device), with online preview and one-click restore.
-- **Large files & local logs**: Supports chunked uploads for large attachments, server-side renames without re-uploading, and persists the latest 100 sync log entries locally.
-- **Built-in Cloud MCP (`/mcp`)**: OAuth 2.1 authenticated endpoint supporting note search, reading/writing, frontmatter updates, image viewing, and PDF / Office document parsing.
+## Prerequisites
 
----
+- **Node.js 22+** (`server/package.json` declares `^22.23.0 || ^24.22.0 || ^26.12.0`).
+- A **Cloudflare account** with **R2** enabled.
+  - If you do not bind a custom domain, activate a `*.workers.dev` subdomain under **Workers & Pages** in the Cloudflare dashboard first.
+  - *(Optional)* A custom domain managed by Cloudflare DNS.
 
 ## Quick Start
 
-### Prerequisites
+### 1. Deploy the Server
 
-1. **Node.js 22+** installed.
-2. A **Cloudflare account** with **R2** enabled. If you do not bind a custom domain, new accounts must first activate a `*.workers.dev` subdomain under **Workers & Pages** in the Cloudflare dashboard.
-3. *(Optional)* A custom domain: uses your `*.workers.dev` address by default, or you can bind a custom domain managed by Cloudflare DNS.
-
----
-
-### 1. Deploy the Server (`server/`)
-
-1. **Install server dependencies**:
+Install dependencies and authenticate with the Cloudflare CLI:
 
 ```bash
 cd server
 npm install
-```
-
-2. **Sign in with the Cloudflare CLI**:
-
-```bash
 npx cf auth login
 ```
 
-3. ***(Optional)* Configure a custom domain or custom settings**:
-
-Skip this step if you want to use the default `*.workers.dev` address. To bind a custom domain or customize timezone and default quota, copy the example config and fill in what you need (leave `d1DatabaseId` and `kvNamespaceId` blank—the setup script creates and writes them back automatically):
+*(Optional)* To bind a custom domain or customize defaults (timezone, quota, resource names), copy the template config and edit as needed. Leave `d1DatabaseId` and `kvNamespaceId` blank—the setup script creates and writes them back automatically:
 
 ```bash
 cp deploy.config.example.json deploy.config.json
 ```
 
-4. **Provision resources and deploy**:
+Provision Cloudflare resources, run D1 migrations, and deploy the Worker:
 
 ```bash
 npm run deploy:init
 ```
 
-This command generates random secrets into `server/.dev.vars`, creates the R2 bucket, D1 database, and KV namespace as needed, runs database migrations, and deploys the Worker.
+After deployment, read the generated credentials from `server/.dev.vars` (git-ignored—never commit or share):
 
-5. **Get your credentials**:
+| Variable | Usage |
+| --- | --- |
+| `SYNC_TOKEN` | Sync token entered in the Obsidian plugin settings |
+| `ADMIN_PASSWORD` | Password used on the browser OAuth page for MCP clients |
 
-After deployment finishes, check `server/.dev.vars` locally (git-ignored—never commit or share it):
-- `SYNC_TOKEN`: sync token for the Obsidian plugin
-- `ADMIN_PASSWORD`: OAuth authorization password for AI MCP clients
+### 2. Install & Configure the Plugin
 
----
+#### Option A: Download from GitHub Releases
 
-### 2. Build & Configure the Plugin (`plugin/`)
+Download `main.js`, `manifest.json`, `styles.css`, and `versions.json` from the [latest release](https://github.com/qqeopp/obsidian-r2-sync-mcp/releases/latest) and place them into:
 
-1. **Build the plugin**:
+```text
+<Vault>/.obsidian/plugins/cloudflare-r2-sync/
+```
+
+#### Option B: Build from Source
 
 ```bash
 cd plugin
@@ -81,85 +76,87 @@ npm install
 npm run build
 ```
 
-2. **Copy into your Obsidian vault**:
+Copy `main.js`, `manifest.json`, `styles.css`, and `versions.json` from `plugin/` into `<Vault>/.obsidian/plugins/cloudflare-r2-sync/`.
 
-Copy these 4 files from `plugin/` into `<Vault>/.obsidian/plugins/cloudflare-r2-sync/`:
-- `main.js`
-- `manifest.json`
-- `styles.css`
-- `versions.json`
+> [!TIP]
+> On desktop, passing `--vault-plugin-dir <Vault>/.obsidian/plugins/cloudflare-r2-sync` to `server/scripts/setup.mjs` builds and copies these files automatically while preserving any existing `data.json`.
 
-*(On desktop, you can also pass `--vault-plugin-dir <Vault>/.obsidian/plugins/cloudflare-r2-sync` to `server/scripts/setup.mjs` to build and copy these files automatically. Make sure to pass the plugin subdirectory rather than the vault root; existing `data.json` is preserved.)*
+#### Connect in Obsidian
 
-3. **Enter connection settings**:
+1. Open **Settings → Community plugins** and enable **Cloudflare R2 Sync**.
+2. Configure the connection settings:
+   - **Server URL**: your Worker HTTPS URL (e.g. `https://sync.example.com` or `https://obsidian-cloud-sync.<subdomain>.workers.dev`)
+   - **Sync token**: `SYNC_TOKEN` from `server/.dev.vars`
+   - **Device ID**: identifier for this device (e.g. `windows-pc`, `macbook`, `iphone`)
+3. Click **Test connection**, then click **Sync now**.
 
-Enable **Cloudflare R2 Sync** in Obsidian **Settings → Community plugins**, then configure:
-- **Server URL**: your Worker's HTTPS URL (e.g., `https://sync.example.com` or `https://obsidian-cloud-sync.<subdomain>.workers.dev`)
-- **Sync token**: `SYNC_TOKEN` from `server/.dev.vars`
-- **Device ID**: a name to identify this device (e.g., `windows-pc`, `macbook`, `iphone`)
+Subsequent plugin releases can be checked and applied from **Settings → Cloudflare R2 Sync → Version & updates**.
 
-Click **Test connection**, then click **Sync now**.
+### 3. Connect an AI Client (Optional)
 
----
-
-### 3. Connect an AI Client (Optional · Remote MCP)
-
-Add the following endpoint in any MCP client that supports OAuth 2.1 Streamable HTTP:
+Add the following Streamable HTTP MCP endpoint in any client that supports OAuth 2.1:
 
 ```text
 https://<worker-domain>/mcp
 ```
 
-In the browser authorization page that opens, choose the permissions (`mcp:read` for read-only, plus `mcp:write` to allow edits) and sign in with `ADMIN_PASSWORD` from `server/.dev.vars`.  
-If an `AGENTS.md` file exists at your vault root, the server automatically injects its contents as workspace instructions when connecting.
+In the browser authorization page, select the scopes (`mcp:read` for read-only access; add `mcp:write` to allow edits) and sign in with `ADMIN_PASSWORD` from `server/.dev.vars`.
 
----
+If an `AGENTS.md` file exists at the vault root, the server injects its contents as workspace instructions when initializing a session.
 
 ## Reference
 
 <details>
-<summary>21 Built-in MCP Tools</summary>
+<summary>MCP Tools (21)</summary>
 
-- **Read & search (11)**:
-  `get_vault_stats`, `list_folders`, `get_vault_tree`, `list_notes`, `search_notes`, `read_note` (supports line-range reading and read-only parsing of `.docx` / `.xlsx` / `.odt` / `.ods`), `read_notes_batch`, `read_image`, `read_pdf`, `list_revisions`, `get_revision_content`
-- **Write & revision restore (10, requires `mcp:write`)**:
-  `create_note`, `update_note`, `upsert_note`, `patch_note`, `append_note`, `prepend_note`, `update_frontmatter`, `move_note`, `delete_note`, `restore_revision`
+| Scope | Tools |
+| --- | --- |
+| `mcp:read` (11) | `get_vault_stats`, `list_folders`, `get_vault_tree`, `list_notes`, `search_notes`, `read_note`, `read_notes_batch`, `read_image`, `read_pdf`, `list_revisions`, `get_revision_content` |
+| `mcp:write` (10) | `create_note`, `update_note`, `upsert_note`, `patch_note`, `append_note`, `prepend_note`, `update_frontmatter`, `move_note`, `delete_note`, `restore_revision` |
 
 </details>
 
 <details>
-<summary>deploy.config.json Fields & Common Scripts</summary>
+<summary>Server Configuration (<code>server/deploy.config.json</code>)</summary>
 
-`server/deploy.config.json` fields (each can be overridden by the corresponding `CF_*` environment variable):
+Each field can be overridden by its corresponding `CF_*` environment variable.
 
-- `accountId` (`CF_ACCOUNT_ID`): Cloudflare Account ID
-- `workerName` (`CF_WORKER_NAME`): Worker name, default `obsidian-cloud-sync`
-- `customDomain` / `zone` (`CF_CUSTOM_DOMAIN` / `CF_ZONE`): custom domain and apex zone; leave blank to use `workers.dev`
-- `bucketName` (`CF_BUCKET_NAME`): R2 bucket name, default `obsidian-vault`
-- `d1DatabaseId` / `d1DatabaseName` (`CF_D1_ID` / `CF_D1_NAME`): D1 database ID and name
-- `kvNamespaceId` (`CF_KV_ID`): KV namespace ID
-- `mcpResourceUrl` (`CF_MCP_RESOURCE_URL`): optional OAuth Resource URL
-- `vaultTimezone` (`CF_VAULT_TIMEZONE`): timezone, default `Asia/Shanghai`
-- `r2QuotaGb` (`CF_R2_QUOTA_GB`): server default R2 quota limit in GB, default `10`
-
-Common scripts (`server/`):
-- `npm run setup`: provision cloud resources, run migrations, and generate/fill `.dev.vars` (without deploying)
-- `npm run setup:secrets`: generate or fill missing secrets in `.dev.vars` locally
-- `npm run deploy`: deploy the Worker using the current `.dev.vars` and config
-- `npm run deploy:init`: run full provisioning, migrations, and deployment
+| Field | Env Variable | Default | Description |
+| --- | --- | --- | --- |
+| `accountId` | `CF_ACCOUNT_ID` | — | Cloudflare Account ID |
+| `workerName` | `CF_WORKER_NAME` | `obsidian-cloud-sync` | Worker name |
+| `customDomain` | `CF_CUSTOM_DOMAIN` | `""` | Custom hostname (empty uses `*.workers.dev`) |
+| `zone` | `CF_ZONE` | `""` | Apex zone in Cloudflare DNS |
+| `bucketName` | `CF_BUCKET_NAME` | `obsidian-vault` | R2 bucket name |
+| `d1DatabaseId` | `CF_D1_ID` | `""` | D1 database ID (auto-filled by setup) |
+| `d1DatabaseName` | `CF_D1_NAME` | `obsidian-vault-db` | D1 database name |
+| `kvNamespaceId` | `CF_KV_ID` | `""` | KV namespace ID (auto-filled by setup) |
+| `mcpResourceUrl` | `CF_MCP_RESOURCE_URL` | `""` | Optional OAuth resource URL |
+| `vaultTimezone` | `CF_VAULT_TIMEZONE` | `Asia/Shanghai` | Timezone used for timestamps |
+| `r2QuotaGb` | `CF_R2_QUOTA_GB` | `10` | Default R2 storage quota (GB) |
 
 </details>
 
----
+<details>
+<summary>Server Scripts (<code>server/</code>)</summary>
 
-## Project Layout & Verification
+| Command | Description |
+| --- | --- |
+| `npm run setup` | Provision resources, run D1 migrations, and generate/fill `.dev.vars` without deploying |
+| `npm run setup:secrets` | Generate or fill missing secrets in `.dev.vars` locally |
+| `npm run deploy` | Deploy the Worker using the current `.dev.vars` and config |
+| `npm run deploy:init` | Run full provisioning, migrations, and deployment |
+| `npm run dev` | Start local development server with `cf dev` |
+
+</details>
+
+## Repository Layout
 
 ```text
-obsidian-cloud-sync/
-├── .gitignore                 # Ignores .dev.vars, deploy.config.json, data.json, and build outputs
-├── README.md                  # English documentation
-├── README.zh-CN.md            # Simplified Chinese documentation
-├── server/                    # Cloudflare Workers backend (Sync API + OAuth 2.1 + Remote MCP)
+obsidian-r2-sync-mcp/
+├── .github/workflows/
+│   └── release.yml                # Builds and publishes plugin assets on version tags
+├── server/                        # Cloudflare Workers backend
 │   ├── cloudflare.config.ts
 │   ├── deploy.config.example.json
 │   ├── .dev.vars.example
@@ -167,18 +164,33 @@ obsidian-cloud-sync/
 │   ├── scripts/setup.mjs
 │   ├── src/
 │   └── test/
-└── plugin/                    # Obsidian sync plugin
-    ├── src/
-    └── test/
+├── plugin/                        # Obsidian plugin
+│   ├── manifest.json
+│   ├── versions.json
+│   ├── src/
+│   └── test/
+├── manifest.json                  # Root manifest copy for release tooling
+├── versions.json                  # Root version map for release tooling
+├── LICENSE
+├── README.md
+└── README.zh-CN.md
 ```
 
+## Development
+
 ```bash
-# Server tests & static checks
+# Server tests, typecheck, and lint/format check
 cd server
 npm test && npm run typecheck && npm run check
 
-# Plugin tests, lint & build
+# Plugin tests, typecheck, lint, and production build
 cd plugin
 npm install
 npm test && npm run typecheck && npm run lint && npm run build
 ```
+
+To publish a new plugin release, update both `manifest.json` and `plugin/manifest.json` to the same version (and `versions.json` / `plugin/versions.json` if needed), then push a matching Git tag (e.g. `0.2.0`) to trigger [`.github/workflows/release.yml`](./.github/workflows/release.yml).
+
+## License
+
+[MIT](./LICENSE)

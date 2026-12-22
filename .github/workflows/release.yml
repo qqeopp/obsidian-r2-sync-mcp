@@ -1,0 +1,71 @@
+name: Release Obsidian Plugin
+
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+
+      - name: Validate manifest versions
+        id: meta
+        shell: bash
+        run: |
+          PLUGIN_VER=$(node -p "require('./plugin/manifest.json').version")
+          ROOT_VER=$(node -p "require('./manifest.json').version")
+          if [ "$PLUGIN_VER" != "$ROOT_VER" ]; then
+            echo "Version mismatch: plugin/manifest.json ($PLUGIN_VER) != manifest.json ($ROOT_VER)"
+            exit 1
+          fi
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [ "$TAG_VER" != "$PLUGIN_VER" ]; then
+              echo "Tag ($GITHUB_REF_NAME) does not match manifest version ($PLUGIN_VER)"
+              exit 1
+            fi
+            RELEASE_TAG="$GITHUB_REF_NAME"
+          else
+            RELEASE_TAG="$PLUGIN_VER"
+          fi
+          echo "version=$PLUGIN_VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Install plugin dependencies
+        working-directory: plugin
+        run: npm ci
+
+      - name: Run plugin tests, lint, and production build
+        working-directory: plugin
+        run: |
+          npm test
+          npm run lint
+          npm run build
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.version }} — Cloudflare R2 Sync
+          generate_release_notes: true
+          files: |
+            plugin/main.js
+            plugin/manifest.json
+            plugin/styles.css
+            plugin/versions.json

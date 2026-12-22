@@ -1,4 +1,4 @@
-import { Notice, Platform, Plugin, setIcon, TAbstractFile, TFile } from "obsidian";
+import { apiVersion, Notice, Platform, Plugin, setIcon, TAbstractFile, TFile } from "obsidian";
 import { CloudSyncApiClient, type R2UsageInfo } from "./api-client";
 import {
 	basenameOf,
@@ -33,6 +33,12 @@ import {
 	type SyncStats,
 	type SyncTransferEvent,
 } from "./sync-engine";
+import {
+	checkForPluginUpdate,
+	installPluginUpdate,
+	parseGitHubRepoFromUrl,
+	type PluginUpdateReleaseInfo,
+} from "./updater";
 import { createObsidianVaultIO, InternalWriteTracker } from "./vault-io";
 
 export interface SyncLogEntry {
@@ -103,6 +109,11 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 	private ribbonEl: HTMLElement | null = null;
 	private syncing = false;
 	private testingConnection = false;
+	private checkingUpdate = false;
+	private updatingPlugin = false;
+	private latestUpdateInfo: PluginUpdateReleaseInfo | null = null;
+	private lastUpdateError: string | null = null;
+	private lastUpdateCheckedAt: number | null = null;
 	private pendingFollowUp = false;
 	private pendingFollowUpReason: "manual" | "edit" | "realtime" | "auto" | null = null;
 	private pendingFollowUpQuiet = false;
@@ -225,6 +236,14 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 					return;
 				}
 				new RevisionHistoryModal(this.app, this, file.path).open();
+			},
+		});
+
+		this.addCommand({
+			id: "check-for-updates",
+			name: tr("检查插件更新", "Check for plugin updates"),
+			callback: () => {
+				void this.checkForUpdates(true);
 			},
 		});
 
@@ -360,6 +379,223 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 
 	isTestingConnection(): boolean {
 		return this.testingConnection;
+	}
+
+	getUpdateState(): {
+		currentVersion: string;
+		repo: string;
+		checking: boolean;
+		updating: boolean;
+		release: PluginUpdateReleaseInfo | null;
+		error: string | null;
+		checkedAt: number | null;
+	} {
+		return {
+			currentVersion: this.manifest.version,
+			repo: parseGitHubRepoFromUrl(this.manifest.authorUrl),
+			checking: this.checkingUpdate,
+			updating: this.updatingPlugin,
+			release: this.latestUpdateInfo,
+			error: this.lastUpdateError,
+			checkedAt: this.lastUpdateCheckedAt,
+		};
+	}
+
+	async checkForUpdates(notify = true): Promise<PluginUpdateReleaseInfo | null> {
+		if (this.pluginUnloaded || this.checkingUpdate || this.updatingPlugin) {
+			return this.latestUpdateInfo;
+		}
+		this.checkingUpdate = true;
+		this.lastUpdateError = null;
+		this.notifyStatusListeners();
+
+		const repo = parseGitHubRepoFromUrl(this.manifest.authorUrl);
+		try {
+			const info = await checkForPluginUpdate(this.manifest.version, { repo });
+			if (this.pluginUnloaded) return null;
+			this.latestUpdateInfo = info;
+			this.lastUpdateError = null;
+			this.lastUpdateCheckedAt = Date.now();
+			this.appendLog(
+				"info",
+				info.hasUpdate
+					? tr(
+							`检查更新：发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}）`,
+							`Update check: new version v${info.latestVersion} available (current v${info.currentVersion})`,
+						)
+					: tr(
+							`检查更新：当前 v${info.currentVersion} 已是最新版本`,
+							`Update check: v${info.currentVersion} is up to date`,
+						),
+			);
+			if (notify) {
+				new Notice(
+					info.hasUpdate
+						? tr(
+								`发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}），可在插件设置中一键更新。`,
+								`New version v${info.latestVersion} available (current v${info.currentVersion}). Open plugin settings to update.`,
+							)
+						: tr(
+								`已是最新版本（v${info.currentVersion}）。`,
+								`Already up to date (v${info.currentVersion}).`,
+							),
+					5000,
+				);
+			}
+			return info;
+		} catch (err) {
+			if (this.pluginUnloaded) return null;
+			const msg = err instanceof Error ? err.message : String(err);
+			this.lastUpdateError = msg;
+			this.lastUpdateCheckedAt = Date.now();
+			this.appendLog("warn", tr(`检查插件更新失败：${msg}`, `Plugin update check failed: ${msg}`));
+			if (notify) {
+				new Notice(msg, 7000);
+			}
+			return null;
+		} finally {
+			this.checkingUpdate = false;
+			if (!this.pluginUnloaded) {
+				this.notifyStatusListeners();
+			}
+		}
+	}
+
+	async installLatestUpdate(): Promise<boolean> {
+		if (this.pluginUnloaded || this.updatingPlugin) return false;
+		if (this.syncing) {
+			new Notice(
+				tr("请等待当前同步完成后再更新插件。", "Please wait for the current sync to finish before updating."),
+				4000,
+			);
+			return false;
+		}
+
+		let release = this.latestUpdateInfo;
+		if (!release) {
+			release = await this.checkForUpdates(false);
+		}
+		if (!release || this.pluginUnloaded) {
+			if (this.lastUpdateError) {
+				new Notice(this.lastUpdateError, 7000);
+			}
+			return false;
+		}
+		if (this.syncing) {
+			new Notice(
+				tr("请等待当前同步完成后再更新插件。", "Please wait for the current sync to finish before updating."),
+				4000,
+			);
+			return false;
+		}
+
+		this.updatingPlugin = true;
+		this.lastUpdateError = null;
+		this.notifyStatusListeners();
+
+		let reloadPending = false;
+		const progressNotice = new Notice(
+			tr(
+				`正在从 GitHub 下载 v${release.latestVersion}...`,
+				`Downloading v${release.latestVersion} from GitHub...`,
+			),
+			0,
+		);
+
+		try {
+			const pluginDir =
+				this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+			const result = await installPluginUpdate(release, {
+				pluginId: this.manifest.id,
+				pluginDir,
+				appVersion: apiVersion,
+				adapter: this.app.vault.adapter,
+			});
+			progressNotice.hide();
+			if (this.pluginUnloaded) return false;
+
+			this.appendLog(
+				"info",
+				tr(
+					`插件已下载并安装 v${result.installedVersion}，准备重载...`,
+					`Installed plugin update v${result.installedVersion}; reloading...`,
+				),
+			);
+			await this.savePluginData();
+
+			const appWithPlugins = this.app as unknown as {
+				plugins?: {
+					loadManifests?: () => Promise<void>;
+					disablePlugin?: (id: string) => Promise<void>;
+					enablePlugin?: (id: string) => Promise<void>;
+				};
+			};
+			const pluginsMgr = appWithPlugins.plugins;
+			const pluginId = this.manifest.id;
+
+			if (pluginsMgr?.disablePlugin && pluginsMgr?.enablePlugin) {
+				reloadPending = true;
+				new Notice(
+					tr(
+						`已更新至 v${result.installedVersion}，正在重载插件...`,
+						`Updated to v${result.installedVersion}, reloading plugin...`,
+					),
+					4000,
+				);
+				window.setTimeout(() => {
+					void (async () => {
+						try {
+							await pluginsMgr.loadManifests?.();
+							await pluginsMgr.disablePlugin?.(pluginId);
+							await pluginsMgr.enablePlugin?.(pluginId);
+							new Notice(
+								tr(
+									`Cloudflare R2 Sync 已更新并重载至 v${result.installedVersion}。`,
+									`Cloudflare R2 Sync updated and reloaded to v${result.installedVersion}.`,
+								),
+								5000,
+							);
+						} catch {
+							this.updatingPlugin = false;
+							if (!this.pluginUnloaded) {
+								this.notifyStatusListeners();
+							}
+							new Notice(
+								tr(
+									`已下载 v${result.installedVersion}，自动重载失败，请重启 Obsidian 生效。`,
+									`Downloaded v${result.installedVersion}; auto-reload failed, please restart Obsidian.`,
+								),
+								8000,
+							);
+						}
+					})();
+				}, 150);
+			} else {
+				new Notice(
+					tr(
+						`已下载 v${result.installedVersion}，请重启 Obsidian 应用更新。`,
+						`Downloaded v${result.installedVersion}. Restart Obsidian to apply the update.`,
+					),
+					8000,
+				);
+			}
+			return true;
+		} catch (err) {
+			progressNotice.hide();
+			if (this.pluginUnloaded) return false;
+			const msg = err instanceof Error ? err.message : String(err);
+			this.lastUpdateError = msg;
+			this.appendLog("error", tr(`更新插件失败：${msg}`, `Plugin update failed: ${msg}`));
+			new Notice(tr(`更新失败：${msg}`, `Update failed: ${msg}`), 9000);
+			return false;
+		} finally {
+			if (!reloadPending) {
+				this.updatingPlugin = false;
+				if (!this.pluginUnloaded) {
+					this.notifyStatusListeners();
+				}
+			}
+		}
 	}
 
 	getStatusSnapshot(): SyncRunSnapshot {
@@ -668,12 +904,14 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 	}
 
 	async restoreFileRevision(path: string, version: number): Promise<boolean> {
-		if (this.syncing) {
+		if (this.syncing || this.updatingPlugin) {
 			throw new Error(
-				tr(
-					"当前正在同步中，请等待同步完成后再恢复历史版本。",
-					"Sync is currently in progress; wait for it to finish before restoring a revision.",
-				),
+				this.updatingPlugin
+					? tr("正在更新插件，请稍后再恢复历史版本。", "Plugin update in progress; wait for it to finish before restoring a revision.")
+					: tr(
+							"当前正在同步中，请等待同步完成后再恢复历史版本。",
+							"Sync is currently in progress; wait for it to finish before restoring a revision.",
+						),
 			);
 		}
 		if (this.debounceTimer !== null) {
@@ -1335,6 +1573,18 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		options?: { allowMassDelete?: boolean; forcePullPaths?: ReadonlySet<string>; quiet?: boolean },
 	): Promise<boolean> {
 		if (this.pluginUnloaded) return false;
+		if (this.updatingPlugin) {
+			if (manual) {
+				new Notice(
+					tr(
+						"正在更新插件，请等待更新完成后再同步。",
+						"Plugin update in progress; please wait until it finishes before syncing.",
+					),
+					4000,
+				);
+			}
+			return false;
+		}
 		if (!this.isConfigured()) {
 			if (manual) {
 				new Notice(

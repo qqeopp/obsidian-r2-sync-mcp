@@ -145,6 +145,8 @@ export function sanitizeLoadedSettings(
 export class CloudSyncSettingTab extends PluginSettingTab {
 	private unsubscribe: (() => void) | null = null;
 	private statusCardEl: HTMLElement | null = null;
+	private updateSectionEl: HTMLElement | null = null;
+	private lastUpdateRenderKey: string | null = null;
 	private testBtnEl: HTMLButtonElement | null = null;
 	private syncBtnEl: HTMLButtonElement | null = null;
 	private urlHintEl: HTMLElement | null = null;
@@ -165,19 +167,19 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		this.renderStatusCard();
 		void this.plugin.maybeRefreshQuotaOnSettingsOpen();
 
-		new Setting(containerEl).setName(tr("常规与语言", "General")).setHeading();
+		new Setting(containerEl).setName(tr("常规", "General")).setHeading();
 
 		new Setting(containerEl)
 			.setName(tr("界面语言", "Interface language"))
 			.setDesc(
 				tr(
-					"切换插件界面与日志语言（默认跟随 Obsidian 语言设置）。",
-					"Choose the plugin UI and log language (defaults to following Obsidian).",
+					"插件界面与日志使用的语言。",
+					"Language used for the plugin UI and logs.",
 				),
 			)
 			.addDropdown((dropdown) =>
 				dropdown
-					.addOption("auto", tr("跟随 Obsidian / Auto", "Auto (follow Obsidian)"))
+					.addOption("auto", tr("跟随 Obsidian", "Follow Obsidian"))
 					.addOption("en", "English")
 					.addOption("zh", "简体中文")
 					.setValue(this.plugin.settings.language)
@@ -198,8 +200,8 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			.setName(tr("服务器地址", "Server URL"))
 			.setDesc(
 				tr(
-					"已部署的 Cloudflare Worker HTTPS 地址，例如 https://your-sync-worker.example.com（本地开发允许 localhost / 127.0.0.1 / [::1] HTTP）。",
-					"HTTPS URL of your deployed Cloudflare Worker, e.g. https://your-sync-worker.example.com (HTTP allowed only for localhost / 127.0.0.1 / [::1]).",
+					"Cloudflare Worker 的 HTTPS 地址。",
+					"HTTPS URL of your Cloudflare Worker.",
 				),
 			)
 			.addText((text) => {
@@ -222,11 +224,11 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		let tokenInputEl: HTMLInputElement | null = null;
 		const configDir = this.app.vault.configDir;
 		new Setting(containerEl)
-			.setName(tr("同步密钥 (Sync token)", "Sync token"))
+			.setName(tr("同步密钥", "Sync token"))
 			.setDesc(
 				tr(
-					`对应服务端 Worker Secret 中的 SYNC_TOKEN 值（不含前缀）。提示：Sync token 保存在本地插件 data.json 中，请勿使用第三方同步工具同步 ${configDir}/plugins/ 目录。`,
-					`Matches SYNC_TOKEN in your Worker secrets. Stored locally in data.json; avoid syncing ${configDir}/plugins/ with third-party tools.`,
+					`对应服务端的 SYNC_TOKEN。密钥保存在本地 data.json 中，请勿用其他同步工具同步 ${configDir}/plugins/。`,
+					`Matches SYNC_TOKEN on the server. Stored locally in data.json; do not sync ${configDir}/plugins/ with other tools.`,
 				),
 			)
 			.addText((text) => {
@@ -254,11 +256,11 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			});
 
 		new Setting(containerEl)
-			.setName(tr("设备标识 (Device ID)", "Device ID"))
+			.setName(tr("设备标识", "Device ID"))
 			.setDesc(
 				tr(
-					"用于标记变更来源与冲突副本命名，便于区分设备（如 Desktop、MacBook、iPhone）。",
-					"Identifies the source device for edits and conflict copies (e.g. Desktop, MacBook, iPhone).",
+					"用于标记同步来源与冲突副本命名，如 Desktop、MacBook、iPhone。",
+					"Identifies this device in sync history and conflict copies, e.g. Desktop or iPhone.",
 				),
 			)
 			.addText((text) => {
@@ -275,14 +277,14 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 				});
 			});
 
-		new Setting(containerEl).setName(tr("自动同步与实时推送", "Auto-sync & realtime")).setHeading();
+		new Setting(containerEl).setName(tr("自动同步", "Auto-sync")).setHeading();
 
 		new Setting(containerEl)
 			.setName(tr("启动时自动同步", "Sync on startup"))
 			.setDesc(
 				tr(
-					"打开应用时自动拉取云端与 AI MCP 的最新修改。",
-					"Automatically pull cloud and AI MCP updates when Obsidian starts.",
+					"打开 Obsidian 时自动执行一次同步。",
+					"Run a sync automatically when Obsidian opens.",
 				),
 			)
 			.addToggle((toggle) =>
@@ -296,8 +298,8 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			.setName(tr("暂停自动同步", "Pause auto-sync"))
 			.setDesc(
 				tr(
-					"开启后暂停所有自动同步与实时拉取（仍可随时手动同步）。",
-					"Pause background auto-sync and realtime pulls (manual sync remains available).",
+					"暂停自动同步与实时拉取，不影响手动同步。",
+					"Pause automatic sync and realtime pulls without affecting manual sync.",
 				),
 			)
 			.addToggle((toggle) =>
@@ -307,11 +309,11 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
-			.setName(tr("实时推送同步 (WebSocket)", "Realtime push (WebSocket)"))
+			.setName(tr("实时同步推送", "Realtime push"))
 			.setDesc(
 				tr(
-					"保持轻量长连接，其他设备或 AI MCP 修改后秒级触发增量拉取（空闲自动休眠）。",
-					"Keep a lightweight WebSocket open to pull remote and AI edits within seconds (hibernates when idle).",
+					"通过 WebSocket 接收远端变更通知并触发同步。",
+					"Receive remote change notifications over WebSocket to trigger sync.",
 				),
 			)
 			.addToggle((toggle) =>
@@ -323,10 +325,10 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			);
 
 		this.addNumericSetting(containerEl, {
-			name: tr("编辑防抖延迟（秒）", "Edit debounce delay (seconds)"),
+			name: tr("编辑后同步延迟（秒）", "Sync delay after edits (seconds)"),
 			desc: tr(
-				"停止编辑笔记多少秒后自动同步（0 关闭自动触发，范围 0–60）。",
-				"Seconds to wait after stopping edits before syncing (0 disables, range 0–60).",
+				"停止编辑后等待同步的秒数，设为 0 关闭（0–60）。",
+				"Seconds to wait after editing before syncing. Set to 0 to disable (0–60).",
 			),
 			get: () => this.plugin.settings.syncOnEditDebounceSeconds,
 			set: (v) => {
@@ -338,10 +340,10 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		});
 
 		this.addNumericSetting(containerEl, {
-			name: tr("后台定时拉取间隔（分钟）", "Periodic sync interval (minutes)"),
+			name: tr("定时同步间隔（分钟）", "Periodic sync interval (minutes)"),
 			desc: tr(
-				"定期检查云端变更（0 关闭定时轮询，范围 0–120）。",
-				"Poll remote changes periodically (0 disables polling, range 0–120).",
+				"定期检查远端变更的间隔，设为 0 关闭（0–120）。",
+				"Interval for checking remote changes. Set to 0 to disable (0–120).",
 			),
 			get: () => this.plugin.settings.autoSyncIntervalMinutes,
 			set: (v) => {
@@ -354,10 +356,10 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		});
 
 		this.addNumericSetting(containerEl, {
-			name: tr("大文件传输提示阈值 (MB)", "Large file transfer indicator (MB)"),
+			name: tr("大文件传输提示阈值（MB）", "Large file transfer notice (MB)"),
 			desc: tr(
-				"后台自动同步上传或下载不小于该体积的文件时，在右下角显示不显眼的进度小提示（默认 2 MB，0 关闭；秒传完成不会闪现）。",
-				"Show a subtle corner progress pill during background uploads or downloads at or above this size (default 2 MB, 0 disables; fast transfers do not flash).",
+				"后台传输达到该体积的文件时显示进度提示，设为 0 关闭（默认 2 MB）。",
+				"Show transfer progress for background files at or above this size. Set to 0 to disable (default 2 MB).",
 			),
 			get: () => this.plugin.settings.largeTransferNoticeMB,
 			set: (v) => {
@@ -373,14 +375,14 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		});
 
 		new Setting(containerEl)
-			.setName(tr("同步范围与额度保护", "Sync scope & quota guard"))
+			.setName(tr("同步范围与额度", "Scope & quota"))
 			.setHeading();
 
 		this.addNumericSetting(containerEl, {
-			name: tr("单文件体积上限 (MB)", "Max file size (MB)"),
+			name: tr("单文件大小上限（MB）", "Max file size (MB)"),
 			desc: tr(
-				"超过该大小的附件自动跳过（默认 200 MB，0 不限制，服务端最高支持 500 MB）。",
-				"Skip attachments larger than this limit (default 200 MB, 0 = unlimited, server cap 500 MB).",
+				"跳过超过该体积的文件，设为 0 不限制（默认 200 MB，上限 500 MB）。",
+				"Skip files larger than this size. Set to 0 for no limit (default 200 MB, max 500 MB).",
 			),
 			get: () => this.plugin.settings.maxFileSizeMB,
 			set: (v) => {
@@ -392,10 +394,10 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		});
 
 		this.addNumericSetting(containerEl, {
-			name: tr("R2 额度上限 (GB)", "R2 quota limit (GB)"),
+			name: tr("R2 额度上限（GB）", "R2 quota limit (GB)"),
 			desc: tr(
-				"用于计算使用率与触发保护的 R2 容量上限（默认 10 GB；设为 0 则使用服务端 R2_QUOTA_GB 环境变量默认值）。",
-				"R2 storage cap used for usage % and write protection (default 10 GB; 0 uses server R2_QUOTA_GB).",
+				"用于计算已用比例的容量上限，设为 0 使用服务端默认值（默认 10 GB）。",
+				"Storage cap used to calculate usage percentage. Set to 0 to use the server default (default 10 GB).",
 			),
 			get: () => this.plugin.settings.quotaGb,
 			set: (v) => {
@@ -412,10 +414,10 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		});
 
 		this.addNumericSetting(containerEl, {
-			name: tr("R2 额度保护上限 (%)", "R2 quota protection limit (%)"),
+			name: tr("R2 额度保护上限（%）", "R2 quota protection limit (%)"),
 			desc: tr(
-				"达到该使用率（按上方 R2 额度上限计算）时停止同步并拦截云端 AI MCP 写入（0 不限制，范围 0–100）。",
-				"Stop syncing and block AI MCP writes when usage reaches this % of the cap above (0 disables, range 0–100).",
+				"已用容量达到该比例时停止写入，设为 0 不限制（0–100）。",
+				"Stop writes when storage usage reaches this percentage. Set to 0 to disable (0–100).",
 			),
 			get: () => this.plugin.settings.quotaStopPercent,
 			set: (v) => {
@@ -475,7 +477,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 					});
 			})
 			.addButton((btn) =>
-				btn.setButtonText(tr("查看详细日志", "View logs")).onClick(() => {
+				btn.setButtonText(tr("查看日志", "View logs")).onClick(() => {
 					new SyncStatusModal(this.app, this.plugin).open();
 				}),
 			)
@@ -499,15 +501,23 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 
 		this.updateActionButtons();
 
+		new Setting(containerEl).setName(tr("版本与更新", "Version & updates")).setHeading();
+		this.updateSectionEl = containerEl.createDiv({ cls: "cloud-sync-update-box" });
+		this.lastUpdateRenderKey = null;
+		this.renderUpdateSection();
+
 		this.unsubscribe = this.plugin.subscribeStatus(() => {
 			this.renderStatusCard();
 			this.updateActionButtons();
+			this.renderUpdateSection();
 		});
 	}
 
 	hide(): void {
 		this.cleanupListener();
 		this.statusCardEl = null;
+		this.updateSectionEl = null;
+		this.lastUpdateRenderKey = null;
 		this.testBtnEl = null;
 		this.syncBtnEl = null;
 		this.urlHintEl = null;
@@ -602,8 +612,112 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		}
 		if (this.syncBtnEl) {
 			const syncing = this.plugin.isSyncing();
-			this.syncBtnEl.disabled = syncing;
+			const updating = this.plugin.getUpdateState().updating;
+			this.syncBtnEl.disabled = syncing || updating;
 			this.syncBtnEl.setText(syncing ? tr("同步中...", "Syncing...") : tr("立即同步", "Sync now"));
+		}
+	}
+
+	private renderUpdateSection(): void {
+		const container = this.updateSectionEl;
+		if (!container) return;
+
+		const state = this.plugin.getUpdateState();
+		const syncing = this.plugin.isSyncing();
+		const renderKey = JSON.stringify([
+			this.plugin.settings.language,
+			state.currentVersion,
+			state.checking,
+			state.updating,
+			state.checkedAt,
+			state.error,
+			syncing,
+			state.release
+				? [state.release.latestVersion, state.release.hasUpdate, state.release.notes]
+				: null,
+		]);
+		if (this.lastUpdateRenderKey === renderKey) {
+			return;
+		}
+		this.lastUpdateRenderKey = renderKey;
+		container.empty();
+		const descParts: string[] = [
+			tr(`当前版本：v${state.currentVersion}`, `Current version: v${state.currentVersion}`),
+		];
+		if (state.release) {
+			if (state.release.hasUpdate) {
+				descParts.push(
+					tr(
+						`发现新版本：v${state.release.latestVersion}`,
+						`Update available: v${state.release.latestVersion}`,
+					),
+				);
+			} else {
+				descParts.push(
+					tr(
+						`已是最新（v${state.release.latestVersion}）`,
+						`Up to date (v${state.release.latestVersion})`,
+					),
+				);
+			}
+		} else if (state.checkedAt && !state.error) {
+			descParts.push(
+				tr(
+					`上次检查：${formatLogTimestamp(state.checkedAt)}`,
+					`Last checked: ${formatLogTimestamp(state.checkedAt)}`,
+				),
+			);
+		}
+
+		const setting = new Setting(container)
+			.setName(tr("插件更新", "Plugin updates"))
+			.setDesc(descParts.join(" · "))
+			.addButton((btn) => {
+				btn
+					.setButtonText(
+						state.checking
+							? tr("检查中...", "Checking...")
+							: tr("检查更新", "Check for updates"),
+					)
+					.setDisabled(state.checking || state.updating)
+					.onClick(async () => {
+						await this.plugin.checkForUpdates(true);
+					});
+			});
+
+		if (state.release?.hasUpdate) {
+			const latestVer = state.release.latestVersion;
+			setting.addButton((btn) => {
+				btn
+					.setButtonText(
+						state.updating
+							? tr("更新中...", "Updating...")
+							: tr(`更新到 v${latestVer}`, `Update to v${latestVer}`),
+					)
+					.setCta()
+					.setDisabled(state.checking || state.updating || syncing)
+					.onClick(async () => {
+						await this.plugin.installLatestUpdate();
+					});
+			});
+		}
+
+		if (state.release?.hasUpdate && state.release.notes) {
+			const preview =
+				state.release.notes.length > 360
+					? `${state.release.notes.slice(0, 359)}…`
+					: state.release.notes;
+			setting.descEl.createDiv({
+				cls: "cloud-sync-update-notes",
+				text: preview,
+			});
+		}
+
+		if (state.error) {
+			setting.descEl.createDiv({
+				cls: "cloud-sync-error-box",
+				text: state.error,
+			});
 		}
 	}
 
@@ -616,7 +730,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		const trackedCount = Object.keys(this.plugin.syncState.syncedFiles).length;
 
 		const header = card.createDiv({ cls: "cloud-sync-card-header" });
-		header.createEl("strong", { text: tr("实时同步状态", "Realtime sync status") });
+		header.createEl("strong", { text: tr("同步状态", "Sync status") });
 
 		const isErrorState = snap.status === "partial_error" || snap.status === "error";
 		const isPaused = snap.status !== "syncing" && !isErrorState && this.plugin.settings.autoSyncPaused;
@@ -726,18 +840,15 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 				quotaBox.createDiv({
 					cls: "cloud-sync-rev-meta",
 					text: tr(
-						`提示：官方接口暂不可用（${quota.apiError}），当前显示 D1 估算值。`,
-						`Note: Cloudflare metrics unavailable (${quota.apiError}); showing D1 estimate.`,
+						`官方统计暂不可用（${quota.apiError}），当前显示 D1 估算值。`,
+						`Cloudflare metrics unavailable (${quota.apiError}); showing D1 estimate.`,
 					),
 				});
 			}
 		} else {
 			quotaBox.createDiv({
 				cls: "cloud-sync-quota-text",
-				text: tr(
-					"R2 已用额度：尚未获取（可点击下方「刷新额度」或完成一次同步后自动更新）",
-					"R2 usage: not loaded yet (click Refresh quota below or complete a sync)",
-				),
+				text: tr("R2 已用额度：尚未获取", "R2 usage: not loaded"),
 			});
 		}
 

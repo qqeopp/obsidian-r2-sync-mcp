@@ -1,3 +1,5 @@
+export const apiVersion = "1.7.2";
+
 export function requestUrl(): never {
 	throw new Error("Mock requestUrl must be provided by the test");
 }
