@@ -1,4 +1,4 @@
-import { App, Notice, PluginSettingTab, Setting } from "obsidian";
+import { App, Notice, PluginSettingTab, Setting, type ToggleComponent } from "obsidian";
 import {
 	formatLogTimestamp,
 	formatPhaseLabel,
@@ -9,9 +9,12 @@ import {
 	sanitizeDeviceId,
 	validateServerUrl,
 } from "./format";
-import { type PluginLanguage, setLocale, tr } from "./i18n";
+import { formatLocaleDateTime, getLocale, type PluginLanguage, setLocale, tr } from "./i18n";
 import type ObsidianCloudSyncPlugin from "./main";
 import { SyncStatusModal } from "./modals";
+
+const INPUT_DEBOUNCE_MS = 400;
+const RESET_CONFIRM_TIMEOUT_MS = 6000;
 
 export interface CloudSyncSettings {
 	language: PluginLanguage;
@@ -76,14 +79,32 @@ export function sanitizeLoadedSettings(
 	const sanitizedDevice = sanitizeDeviceId(rawDevice, "");
 	const toNumericString = (v: unknown, fallback: number): string =>
 		typeof v === "number" || typeof v === "string" ? String(v) : String(fallback);
+	const rawQuotaStr = toNumericString(rec.quotaGb, DEFAULT_SETTINGS.quotaGb);
+	const rawQuotaNum = Number(rawQuotaStr.trim());
 	const parsedQuotaGb =
-		parseBoundedNumber(
-			toNumericString(rec.quotaGb, DEFAULT_SETTINGS.quotaGb),
-			DEFAULT_SETTINGS.quotaGb,
-			0,
-			10000,
-			2,
-		) ?? DEFAULT_SETTINGS.quotaGb;
+		parseBoundedNumber(rawQuotaStr, DEFAULT_SETTINGS.quotaGb, 0, 10000, 2) ??
+		DEFAULT_SETTINGS.quotaGb;
+	const quotaGb =
+		parsedQuotaGb > 0 && parsedQuotaGb < 0.1
+			? 0.1
+			: Number.isFinite(rawQuotaNum) && rawQuotaNum > 0 && parsedQuotaGb === 0
+				? 0.1
+				: parsedQuotaGb;
+
+	const rawLargeNoticeStr = toNumericString(
+		rec.largeTransferNoticeMB,
+		DEFAULT_SETTINGS.largeTransferNoticeMB,
+	);
+	const rawLargeNoticeNum = Number(rawLargeNoticeStr.trim());
+	const parsedLargeNotice =
+		parseBoundedNumber(rawLargeNoticeStr, DEFAULT_SETTINGS.largeTransferNoticeMB, 0, 500, 1) ??
+		DEFAULT_SETTINGS.largeTransferNoticeMB;
+	const largeTransferNoticeMB =
+		parsedLargeNotice > 0 && parsedLargeNotice < 0.1
+			? 0.1
+			: Number.isFinite(rawLargeNoticeNum) && rawLargeNoticeNum > 0 && parsedLargeNotice === 0
+				? 0.1
+				: parsedLargeNotice;
 
 	return {
 		language,
@@ -112,14 +133,7 @@ export function sanitizeLoadedSettings(
 				0,
 				120,
 			) ?? DEFAULT_SETTINGS.autoSyncIntervalMinutes,
-		largeTransferNoticeMB:
-			parseBoundedNumber(
-				toNumericString(rec.largeTransferNoticeMB, DEFAULT_SETTINGS.largeTransferNoticeMB),
-				DEFAULT_SETTINGS.largeTransferNoticeMB,
-				0,
-				500,
-				1,
-			) ?? DEFAULT_SETTINGS.largeTransferNoticeMB,
+		largeTransferNoticeMB,
 		maxFileSizeMB:
 			parseBoundedInt(
 				toNumericString(rec.maxFileSizeMB, DEFAULT_SETTINGS.maxFileSizeMB),
@@ -127,7 +141,7 @@ export function sanitizeLoadedSettings(
 				0,
 				500,
 			) ?? DEFAULT_SETTINGS.maxFileSizeMB,
-		quotaGb: parsedQuotaGb > 0 && parsedQuotaGb < 0.1 ? 0.1 : parsedQuotaGb,
+		quotaGb,
 		quotaStopPercent:
 			parseBoundedInt(
 				toNumericString(rec.quotaStopPercent, DEFAULT_SETTINGS.quotaStopPercent),
@@ -142,14 +156,46 @@ export function sanitizeLoadedSettings(
 	};
 }
 
+function applyRawTextInputAttributes(el: HTMLInputElement | HTMLTextAreaElement): void {
+	el.spellcheck = false;
+	el.setAttribute("autocapitalize", "off");
+	el.setAttribute("autocorrect", "off");
+	el.setAttribute("autocomplete", "off");
+}
+
+interface StatusCardRefs {
+	badgeEl: HTMLElement;
+	progressWrapEl: HTMLElement;
+	progressTrackEl: HTMLElement;
+	progressBarEl: HTMLElement;
+	progressTextEl: HTMLElement;
+	trackedEl: HTMLElement;
+	cursorEl: HTMLElement;
+	rtPillEl: HTMLElement;
+	lastSyncEl: HTMLElement;
+	statsLineEl: HTMLElement;
+	quotaTextEl: HTMLElement;
+	quotaTrackEl: HTMLElement;
+	quotaFillEl: HTMLElement;
+	quotaApiErrEl: HTMLElement;
+	errorBoxEl: HTMLElement;
+	logBoxEl: HTMLElement;
+}
+
 export class CloudSyncSettingTab extends PluginSettingTab {
 	private unsubscribe: (() => void) | null = null;
-	private statusCardEl: HTMLElement | null = null;
+	private statusCardRefs: StatusCardRefs | null = null;
+	private lastStatusLogKey = "";
 	private updateSectionEl: HTMLElement | null = null;
 	private lastUpdateRenderKey: string | null = null;
 	private testBtnEl: HTMLButtonElement | null = null;
 	private syncBtnEl: HTMLButtonElement | null = null;
+	private resetCursorBtnEl: HTMLButtonElement | null = null;
+	private confirmingResetCursor = false;
+	private resetConfirmTimer: number | null = null;
+	private pauseToggle: ToggleComponent | null = null;
 	private urlHintEl: HTMLElement | null = null;
+	private pendingFlushes = new Set<() => void>();
 
 	constructor(
 		app: App,
@@ -159,11 +205,12 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 	}
 
 	display(): void {
-		this.cleanupListener();
+		this.cleanupTabState(true);
 		const { containerEl } = this;
 		containerEl.empty();
 
-		this.statusCardEl = containerEl.createDiv({ cls: "cloud-sync-status-card" });
+		const statusCardEl = containerEl.createDiv({ cls: "cloud-sync-status-card" });
+		this.statusCardRefs = this.createStatusCard(statusCardEl);
 		this.renderStatusCard();
 		void this.plugin.maybeRefreshQuotaOnSettingsOpen();
 
@@ -172,10 +219,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName(tr("界面语言", "Interface language"))
 			.setDesc(
-				tr(
-					"插件界面与日志使用的语言。",
-					"Language used for the plugin UI and logs.",
-				),
+				tr("插件界面与日志使用的语言。", "Language used for the plugin UI and logs."),
 			)
 			.addDropdown((dropdown) =>
 				dropdown
@@ -189,7 +233,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 						this.plugin.settings.language = nextLang;
 						setLocale(nextLang);
 						await this.plugin.savePluginData();
-						this.plugin.refreshStatusBar();
+						this.plugin.refreshLocaleUI();
 						this.display();
 					}),
 			);
@@ -199,27 +243,50 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		const urlSetting = new Setting(containerEl)
 			.setName(tr("服务器地址", "Server URL"))
 			.setDesc(
-				tr(
-					"Cloudflare Worker 的 HTTPS 地址。",
-					"HTTPS URL of your Cloudflare Worker.",
-				),
+				tr("Cloudflare Worker 的 HTTPS 地址。", "HTTPS URL of your Cloudflare Worker."),
 			)
 			.addText((text) => {
+				text.inputEl.type = "url";
+				applyRawTextInputAttributes(text.inputEl);
+				let dirty = false;
+				let timer: number | null = null;
+				const commit = (immediateRealtime: boolean) => {
+					if (timer !== null) {
+						window.clearTimeout(timer);
+						timer = null;
+					}
+					if (!dirty) return;
+					dirty = false;
+					const trimmed = text.getValue().trim();
+					if (trimmed !== this.plugin.settings.serverUrl) {
+						this.plugin.settings.serverUrl = trimmed;
+						void this.plugin.savePluginData();
+						if (immediateRealtime) {
+							this.plugin.refreshRealtimeConnection();
+						} else {
+							this.plugin.scheduleRealtimeConnectionRefresh();
+						}
+					} else if (immediateRealtime) {
+						this.plugin.refreshRealtimeConnection();
+					}
+				};
+				this.pendingFlushes.add(() => commit(false));
+
 				text
 					.setPlaceholder("https://your-sync-worker.example.com")
 					.setValue(this.plugin.settings.serverUrl)
-					.onChange(async (value) => {
-						this.plugin.settings.serverUrl = value.trim();
-						this.updateUrlHint();
-						await this.plugin.savePluginData();
-						this.plugin.scheduleRealtimeConnectionRefresh();
+					.onChange((value) => {
+						dirty = true;
+						this.updateUrlHint(value.trim());
+						if (timer !== null) window.clearTimeout(timer);
+						timer = window.setTimeout(() => commit(false), INPUT_DEBOUNCE_MS);
 					});
 				text.inputEl.addEventListener("blur", () => {
-					this.plugin.refreshRealtimeConnection();
+					commit(true);
 				});
 			});
 		this.urlHintEl = urlSetting.descEl.createDiv({ cls: "cloud-sync-url-error" });
-		this.updateUrlHint();
+		this.updateUrlHint(this.plugin.settings.serverUrl.trim());
 
 		let tokenInputEl: HTMLInputElement | null = null;
 		const configDir = this.app.vault.configDir;
@@ -234,24 +301,54 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			.addText((text) => {
 				tokenInputEl = text.inputEl;
 				text.inputEl.type = "password";
+				applyRawTextInputAttributes(text.inputEl);
+				let dirty = false;
+				let timer: number | null = null;
+				const commit = (immediateRealtime: boolean) => {
+					if (timer !== null) {
+						window.clearTimeout(timer);
+						timer = null;
+					}
+					if (!dirty) return;
+					dirty = false;
+					const trimmed = text.getValue().trim();
+					if (trimmed !== this.plugin.settings.syncToken) {
+						this.plugin.settings.syncToken = trimmed;
+						void this.plugin.savePluginData();
+						if (immediateRealtime) {
+							this.plugin.refreshRealtimeConnection();
+						} else {
+							this.plugin.scheduleRealtimeConnectionRefresh();
+						}
+					}
+				};
+				this.pendingFlushes.add(() => commit(false));
+
 				text
 					.setPlaceholder(tr("输入 SYNC_TOKEN", "Enter SYNC_TOKEN"))
 					.setValue(this.plugin.settings.syncToken)
-					.onChange(async (value) => {
-						this.plugin.settings.syncToken = value.trim();
-						await this.plugin.savePluginData();
-						this.plugin.scheduleRealtimeConnectionRefresh();
+					.onChange(() => {
+						dirty = true;
+						if (timer !== null) window.clearTimeout(timer);
+						timer = window.setTimeout(() => commit(false), INPUT_DEBOUNCE_MS);
 					});
 				text.inputEl.addEventListener("blur", () => {
-					this.plugin.refreshRealtimeConnection();
+					commit(true);
 				});
 			})
 			.addButton((btn) => {
+				btn.buttonEl.setAttribute("aria-pressed", "false");
+				btn.buttonEl.setAttribute("aria-label", tr("显示同步密钥", "Show sync token"));
 				btn.setButtonText(tr("显示", "Show")).onClick(() => {
 					if (!tokenInputEl) return;
 					const reveal = tokenInputEl.type === "password";
 					tokenInputEl.type = reveal ? "text" : "password";
 					btn.setButtonText(reveal ? tr("隐藏", "Hide") : tr("显示", "Show"));
+					btn.buttonEl.setAttribute("aria-pressed", String(reveal));
+					btn.buttonEl.setAttribute(
+						"aria-label",
+						reveal ? tr("隐藏同步密钥", "Hide sync token") : tr("显示同步密钥", "Show sync token"),
+					);
 				});
 			});
 
@@ -264,16 +361,39 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 				),
 			)
 			.addText((text) => {
-				text
-					.setValue(this.plugin.settings.deviceId)
-					.onChange(async (value) => {
-						this.plugin.settings.deviceId = sanitizeDeviceId(value);
-						await this.plugin.savePluginData();
-						this.plugin.scheduleRealtimeConnectionRefresh();
-					});
+				applyRawTextInputAttributes(text.inputEl);
+				let dirty = false;
+				let timer: number | null = null;
+				const commit = (immediateRealtime: boolean, normalizeField: boolean) => {
+					if (timer !== null) {
+						window.clearTimeout(timer);
+						timer = null;
+					}
+					if (!dirty) return;
+					dirty = false;
+					const next = sanitizeDeviceId(text.getValue());
+					if (normalizeField) {
+						text.setValue(next);
+					}
+					if (next !== this.plugin.settings.deviceId) {
+						this.plugin.settings.deviceId = next;
+						void this.plugin.savePluginData();
+						if (immediateRealtime) {
+							this.plugin.refreshRealtimeConnection();
+						} else {
+							this.plugin.scheduleRealtimeConnectionRefresh();
+						}
+					}
+				};
+				this.pendingFlushes.add(() => commit(false, false));
+
+				text.setValue(this.plugin.settings.deviceId).onChange(() => {
+					dirty = true;
+					if (timer !== null) window.clearTimeout(timer);
+					timer = window.setTimeout(() => commit(false, false), INPUT_DEBOUNCE_MS);
+				});
 				text.inputEl.addEventListener("blur", () => {
-					text.setValue(this.plugin.settings.deviceId);
-					this.plugin.refreshRealtimeConnection();
+					commit(true, true);
 				});
 			});
 
@@ -282,10 +402,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName(tr("启动时自动同步", "Sync on startup"))
 			.setDesc(
-				tr(
-					"打开 Obsidian 时自动执行一次同步。",
-					"Run a sync automatically when Obsidian opens.",
-				),
+				tr("打开 Obsidian 时自动执行一次同步。", "Run a sync automatically when Obsidian opens."),
 			)
 			.addToggle((toggle) =>
 				toggle.setValue(this.plugin.settings.syncOnStartup).onChange(async (value) => {
@@ -302,11 +419,12 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 					"Pause automatic sync and realtime pulls without affecting manual sync.",
 				),
 			)
-			.addToggle((toggle) =>
+			.addToggle((toggle) => {
+				this.pauseToggle = toggle;
 				toggle.setValue(this.plugin.settings.autoSyncPaused).onChange(async (value) => {
 					await this.plugin.setAutoSyncPaused(value);
-				}),
-			);
+				});
+			});
 
 		new Setting(containerEl)
 			.setName(tr("实时同步推送", "Realtime push"))
@@ -369,14 +487,13 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			min: 0,
 			max: 500,
 			allowDecimal: true,
+			decimals: 1,
 			afterSave: () => {
 				this.plugin.refreshLargeTransferThreshold();
 			},
 		});
 
-		new Setting(containerEl)
-			.setName(tr("同步范围与额度", "Scope & quota"))
-			.setHeading();
+		new Setting(containerEl).setName(tr("同步范围与额度", "Scope and quota")).setHeading();
 
 		this.addNumericSetting(containerEl, {
 			name: tr("单文件大小上限（MB）", "Max file size (MB)"),
@@ -407,6 +524,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			min: 0,
 			max: 10000,
 			allowDecimal: true,
+			decimals: 2,
 			afterSave: () => {
 				this.renderStatusCard();
 				this.plugin.syncQuotaPolicyToServer();
@@ -442,28 +560,49 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			)
 			.addTextArea((area) => {
 				area.inputEl.rows = 4;
-				area
-					.setValue(this.plugin.settings.ignoredPathsText)
-					.onChange(async (value) => {
-						this.plugin.settings.ignoredPathsText = value;
-						await this.plugin.savePluginData();
-					});
+				applyRawTextInputAttributes(area.inputEl);
+				let dirty = false;
+				let timer: number | null = null;
+				const commit = () => {
+					if (timer !== null) {
+						window.clearTimeout(timer);
+						timer = null;
+					}
+					if (!dirty) return;
+					dirty = false;
+					const next = area.getValue();
+					if (next !== this.plugin.settings.ignoredPathsText) {
+						this.plugin.settings.ignoredPathsText = next;
+						void this.plugin.savePluginData();
+					}
+				};
+				this.pendingFlushes.add(commit);
+
+				area.setValue(this.plugin.settings.ignoredPathsText).onChange(() => {
+					dirty = true;
+					if (timer !== null) window.clearTimeout(timer);
+					timer = window.setTimeout(commit, INPUT_DEBOUNCE_MS);
+				});
+				area.inputEl.addEventListener("blur", commit);
 			});
 
-		new Setting(containerEl).setName(tr("操作与诊断", "Actions & diagnostics")).setHeading();
+		new Setting(containerEl).setName(tr("操作与诊断", "Actions and diagnostics")).setHeading();
 
 		const actionsEl = containerEl.createDiv({ cls: "cloud-sync-settings-actions" });
 
 		new Setting(actionsEl)
 			.addButton((btn) => {
 				this.testBtnEl = btn.buttonEl;
-				btn.setButtonText(
-					this.plugin.isTestingConnection()
-						? tr("测试连接中...", "Testing...")
-						: tr("测试连接", "Test connection"),
-				).onClick(async () => {
-					await this.plugin.testConnection();
-				});
+				btn
+					.setButtonText(
+						this.plugin.isTestingConnection()
+							? tr("测试连接中...", "Testing...")
+							: tr("测试连接", "Test connection"),
+					)
+					.onClick(async () => {
+						this.flushPendingInputs();
+						await this.plugin.testConnection();
+					});
 			})
 			.addButton((btn) => {
 				this.syncBtnEl = btn.buttonEl;
@@ -473,6 +612,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 					)
 					.setCta()
 					.onClick(async () => {
+						this.flushPendingInputs();
 						await this.plugin.triggerSync(true);
 					});
 			})
@@ -483,30 +623,50 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			)
 			.addButton((btn) =>
 				btn.setButtonText(tr("刷新额度", "Refresh quota")).onClick(async () => {
+					this.flushPendingInputs();
 					await this.plugin.refreshR2Usage(true, true);
 				}),
 			)
-			.addButton((btn) =>
+			.addButton((btn) => {
+				this.resetCursorBtnEl = btn.buttonEl;
 				btn.setButtonText(tr("重置同步游标", "Reset sync cursor")).onClick(async () => {
-					await this.plugin.resetSyncCursor();
-					new Notice(
-						tr(
-							"已重置本地同步游标，下次同步将重新校验全部文件。",
-							"Local sync cursor reset; the next sync will reconcile all files.",
-						),
-						5000,
-					);
-				}),
-			);
+					if (this.plugin.isSyncing() || this.plugin.getUpdateState().updating) return;
+					if (!this.confirmingResetCursor) {
+						this.confirmingResetCursor = true;
+						this.updateActionButtons();
+						if (this.resetConfirmTimer !== null) {
+							window.clearTimeout(this.resetConfirmTimer);
+						}
+						this.resetConfirmTimer = window.setTimeout(() => {
+							this.resetConfirmTimer = null;
+							this.confirmingResetCursor = false;
+							this.updateActionButtons();
+						}, RESET_CONFIRM_TIMEOUT_MS);
+						return;
+					}
+					this.clearResetConfirmState();
+					const ok = await this.plugin.resetSyncCursor();
+					if (ok) {
+						new Notice(
+							tr(
+								"已重置本地同步游标，下次同步将重新校验全部文件。",
+								"Local sync cursor reset; the next sync will reconcile all files.",
+							),
+							5000,
+						);
+					}
+				});
+			});
 
 		this.updateActionButtons();
 
-		new Setting(containerEl).setName(tr("版本与更新", "Version & updates")).setHeading();
+		new Setting(containerEl).setName(tr("版本与更新", "Version and updates")).setHeading();
 		this.updateSectionEl = containerEl.createDiv({ cls: "cloud-sync-update-box" });
 		this.lastUpdateRenderKey = null;
 		this.renderUpdateSection();
 
 		this.unsubscribe = this.plugin.subscribeStatus(() => {
+			this.syncLiveToggleValues();
 			this.renderStatusCard();
 			this.updateActionButtons();
 			this.renderUpdateSection();
@@ -514,19 +674,54 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 	}
 
 	hide(): void {
-		this.cleanupListener();
-		this.statusCardEl = null;
+		this.cleanupTabState(true);
+		this.statusCardRefs = null;
+		this.lastStatusLogKey = "";
 		this.updateSectionEl = null;
 		this.lastUpdateRenderKey = null;
 		this.testBtnEl = null;
 		this.syncBtnEl = null;
+		this.resetCursorBtnEl = null;
+		this.pauseToggle = null;
 		this.urlHintEl = null;
 	}
 
-	private updateUrlHint(): void {
+	private flushPendingInputs(): void {
+		for (const flush of this.pendingFlushes) {
+			flush();
+		}
+	}
+
+	private clearResetConfirmState(): void {
+		this.confirmingResetCursor = false;
+		if (this.resetConfirmTimer !== null) {
+			window.clearTimeout(this.resetConfirmTimer);
+			this.resetConfirmTimer = null;
+		}
+	}
+
+	private cleanupTabState(flush: boolean): void {
+		if (flush) {
+			this.flushPendingInputs();
+		}
+		this.pendingFlushes.clear();
+		this.clearResetConfirmState();
+		if (this.unsubscribe) {
+			this.unsubscribe();
+			this.unsubscribe = null;
+		}
+	}
+
+	private syncLiveToggleValues(): void {
+		if (this.pauseToggle && this.pauseToggle.getValue() !== this.plugin.settings.autoSyncPaused) {
+			this.pauseToggle.setValue(this.plugin.settings.autoSyncPaused);
+		}
+	}
+
+	private updateUrlHint(rawInput?: string): void {
 		const el = this.urlHintEl;
 		if (!el) return;
-		const raw = this.plugin.settings.serverUrl.trim();
+		const raw = (rawInput ?? this.plugin.settings.serverUrl).trim();
 		if (!raw) {
 			el.setText("");
 			el.toggleClass("is-hidden", true);
@@ -553,68 +748,117 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			min: number;
 			max: number;
 			allowDecimal?: boolean;
+			decimals?: number;
 			afterSave?: (value: number) => void;
 		},
 	): void {
+		const decimals = cfg.decimals ?? 2;
+		const intRegex = cfg.min >= 0 ? /^\d+$/ : /^-?\d+$/;
+		const decRegex = new RegExp(`^\\d+(?:\\.\\d{1,${decimals}})?$`);
+
 		new Setting(containerEl)
 			.setName(cfg.name)
 			.setDesc(cfg.desc)
 			.addText((text) => {
 				text.inputEl.inputMode = cfg.allowDecimal ? "decimal" : "numeric";
-				text
-					.setValue(String(cfg.get()))
-					.onChange(async (value) => {
-						const trimmed = value.trim();
+				applyRawTextInputAttributes(text.inputEl);
+
+				let dirty = false;
+				let timer: number | null = null;
+
+				const parseValue = (raw: string, strict: boolean): number | null => {
+					const trimmed = raw.trim();
+					if (strict) {
 						if (cfg.allowDecimal) {
-							if (!/^\d+(?:\.\d{1,2})?$/.test(trimmed)) return;
-						} else if (!/^-?\d+$/.test(trimmed)) {
-							return;
+							if (!decRegex.test(trimmed)) return null;
+						} else if (!intRegex.test(trimmed)) {
+							return null;
 						}
-						const next = cfg.allowDecimal
-							? parseBoundedNumber(trimmed, cfg.fallback, cfg.min, cfg.max, 2)
-							: parseBoundedInt(trimmed, cfg.fallback, cfg.min, cfg.max);
-						if (next === null) return;
-						if (cfg.allowDecimal && next > 0 && next < 0.1) return;
-						cfg.set(next);
-						await this.plugin.savePluginData();
-						cfg.afterSave?.(next);
-					});
-				text.inputEl.addEventListener("blur", () => {
+					}
 					const parsed = cfg.allowDecimal
-						? parseBoundedNumber(text.getValue(), cfg.fallback, cfg.min, cfg.max, 2)
-						: parseBoundedInt(text.getValue(), cfg.fallback, cfg.min, cfg.max);
-					const rawNext = parsed ?? cfg.get();
-					const next = cfg.allowDecimal && rawNext > 0 && rawNext < 0.1 ? 0.1 : rawNext;
-					const changed = next !== cfg.get();
-					cfg.set(next);
-					text.setValue(String(next));
+						? parseBoundedNumber(trimmed, cfg.fallback, cfg.min, cfg.max, decimals)
+						: parseBoundedInt(trimmed, cfg.fallback, cfg.min, cfg.max);
+					if (parsed === null) return null;
+					const rawNum = Number(trimmed);
+					const roundedTinyPositiveToZero =
+						cfg.allowDecimal && Number.isFinite(rawNum) && rawNum > 0 && parsed === 0;
+					if ((cfg.allowDecimal && parsed > 0 && parsed < 0.1) || roundedTinyPositiveToZero) {
+						return strict ? null : 0.1;
+					}
+					return parsed;
+				};
+
+				const commit = (finalize: boolean) => {
+					if (timer !== null) {
+						window.clearTimeout(timer);
+						timer = null;
+					}
+					if (!dirty && !finalize) return;
+					const parsed = parseValue(text.getValue(), !finalize);
+					if (parsed === null) {
+						if (finalize) {
+							dirty = false;
+							text.setValue(String(cfg.get()));
+						}
+						return;
+					}
+					dirty = false;
+					const changed = parsed !== cfg.get();
+					cfg.set(parsed);
+					if (finalize) {
+						text.setValue(String(parsed));
+					}
 					if (changed) {
 						void this.plugin.savePluginData().then(() => {
-							cfg.afterSave?.(next);
+							cfg.afterSave?.(parsed);
 						});
+					}
+				};
+
+				this.pendingFlushes.add(() => commit(true));
+
+				text.setValue(String(cfg.get())).onChange(() => {
+					dirty = true;
+					if (timer !== null) window.clearTimeout(timer);
+					timer = window.setTimeout(() => commit(false), INPUT_DEBOUNCE_MS);
+				});
+				text.inputEl.addEventListener("blur", () => {
+					commit(true);
+				});
+				text.inputEl.addEventListener("keydown", (evt: KeyboardEvent) => {
+					if (evt.key === "Enter") {
+						commit(true);
 					}
 				});
 			});
 	}
 
-	private cleanupListener(): void {
-		if (this.unsubscribe) {
-			this.unsubscribe();
-			this.unsubscribe = null;
-		}
-	}
-
 	private updateActionButtons(): void {
+		const syncing = this.plugin.isSyncing();
+		const updating = this.plugin.getUpdateState().updating;
 		if (this.testBtnEl) {
 			const testing = this.plugin.isTestingConnection();
-			this.testBtnEl.disabled = testing;
-			this.testBtnEl.setText(testing ? tr("测试连接中...", "Testing...") : tr("测试连接", "Test connection"));
+			this.testBtnEl.disabled = testing || updating;
+			this.testBtnEl.setText(
+				testing ? tr("测试连接中...", "Testing...") : tr("测试连接", "Test connection"),
+			);
 		}
 		if (this.syncBtnEl) {
-			const syncing = this.plugin.isSyncing();
-			const updating = this.plugin.getUpdateState().updating;
 			this.syncBtnEl.disabled = syncing || updating;
 			this.syncBtnEl.setText(syncing ? tr("同步中...", "Syncing...") : tr("立即同步", "Sync now"));
+		}
+		if (this.resetCursorBtnEl) {
+			const disabled = syncing || updating;
+			if (disabled && this.confirmingResetCursor) {
+				this.clearResetConfirmState();
+			}
+			this.resetCursorBtnEl.disabled = disabled;
+			this.resetCursorBtnEl.toggleClass("mod-warning", this.confirmingResetCursor);
+			this.resetCursorBtnEl.setText(
+				this.confirmingResetCursor
+					? tr("再次点击确认重置", "Click again to confirm")
+					: tr("重置同步游标", "Reset sync cursor"),
+			);
 		}
 	}
 
@@ -660,7 +904,8 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 					),
 				);
 			}
-		} else if (state.checkedAt && !state.error) {
+		}
+		if (state.checkedAt && !state.error) {
 			descParts.push(
 				tr(
 					`上次检查：${formatLogTimestamp(state.checkedAt)}`,
@@ -721,44 +966,111 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		}
 	}
 
+	private createStatusCard(card: HTMLElement): StatusCardRefs {
+		const header = card.createDiv({ cls: "cloud-sync-card-header" });
+		header.createEl("strong", { text: tr("同步状态", "Sync status") });
+		const badgeEl = header.createSpan({ cls: "cloud-sync-badge" });
+
+		const progressWrapEl = card.createDiv({ cls: "cloud-sync-hidden" });
+		const progressTrackEl = progressWrapEl.createDiv({
+			cls: "cloud-sync-progress-track",
+			attr: {
+				role: "progressbar",
+				"aria-valuemin": "0",
+				"aria-valuemax": "100",
+				"aria-label": tr("同步进度", "Sync progress"),
+			},
+		});
+		const progressBarEl = progressTrackEl.createDiv({ cls: "cloud-sync-progress-bar" });
+		const progressTextEl = progressWrapEl.createDiv({ cls: "cloud-sync-progress-text" });
+
+		const grid = card.createDiv({ cls: "cloud-sync-meta-grid" });
+		const trackedEl = grid.createDiv();
+		const cursorEl = grid.createDiv();
+		const rtPillEl = grid.createSpan({ cls: "cloud-sync-rt-pill" });
+		const lastSyncEl = grid.createDiv();
+
+		const statsLineEl = card.createDiv({ cls: "cloud-sync-stats-line cloud-sync-hidden" });
+
+		const quotaBox = card.createDiv({ cls: "cloud-sync-quota-box" });
+		const quotaTextEl = quotaBox.createDiv({ cls: "cloud-sync-quota-text" });
+		const quotaTrackEl = quotaBox.createDiv({
+			cls: "cloud-sync-quota-track cloud-sync-hidden",
+			attr: {
+				role: "progressbar",
+				"aria-valuemin": "0",
+				"aria-valuemax": "100",
+				"aria-label": tr("R2 存储额度使用比例", "R2 storage quota usage"),
+			},
+		});
+		const quotaFillEl = quotaTrackEl.createDiv({ cls: "cloud-sync-quota-bar" });
+		const quotaApiErrEl = quotaBox.createDiv({ cls: "cloud-sync-rev-meta cloud-sync-hidden" });
+
+		const errorBoxEl = card.createDiv({ cls: "cloud-sync-error-box cloud-sync-hidden" });
+		const logBoxEl = card.createDiv({
+			cls: "cloud-sync-log-box is-compact cloud-sync-hidden",
+		});
+
+		return {
+			badgeEl,
+			progressWrapEl,
+			progressTrackEl,
+			progressBarEl,
+			progressTextEl,
+			trackedEl,
+			cursorEl,
+			rtPillEl,
+			lastSyncEl,
+			statsLineEl,
+			quotaTextEl,
+			quotaTrackEl,
+			quotaFillEl,
+			quotaApiErrEl,
+			errorBoxEl,
+			logBoxEl,
+		};
+	}
+
 	private renderStatusCard(): void {
-		const card = this.statusCardEl;
-		if (!card) return;
-		card.empty();
+		const refs = this.statusCardRefs;
+		if (!refs) return;
 
 		const snap = this.plugin.getStatusSnapshot();
 		const trackedCount = Object.keys(this.plugin.syncState.syncedFiles).length;
-
-		const header = card.createDiv({ cls: "cloud-sync-card-header" });
-		header.createEl("strong", { text: tr("同步状态", "Sync status") });
+		const locale = getLocale();
 
 		const isErrorState = snap.status === "partial_error" || snap.status === "error";
 		const isPaused = snap.status !== "syncing" && !isErrorState && this.plugin.settings.autoSyncPaused;
-		const badge = header.createSpan({
-			cls: `cloud-sync-badge is-${isPaused ? "paused" : snap.status}`,
-		});
+		const badgeState = isPaused ? "paused" : snap.status;
+		refs.badgeEl.className = `cloud-sync-badge is-${badgeState}`;
 		if (snap.status === "syncing") {
-			badge.setText(
+			refs.badgeEl.setText(
 				tr(`同步中 · ${formatPhaseLabel(snap.phase)}`, `Syncing · ${formatPhaseLabel(snap.phase)}`),
 			);
 		} else if (isPaused) {
-			badge.setText(tr("自动同步已暂停", "Auto-sync paused"));
+			refs.badgeEl.setText(tr("自动同步已暂停", "Auto-sync paused"));
 		} else if (snap.status === "success") {
-			badge.setText(tr("同步正常", "Up to date"));
+			refs.badgeEl.setText(tr("同步正常", "Up to date"));
 		} else if (snap.status === "partial_error") {
-			badge.setText(tr("部分文件失败", "Partial failure"));
+			refs.badgeEl.setText(tr("部分文件失败", "Partial failure"));
 		} else if (snap.status === "error") {
-			badge.setText(tr("同步失败", "Sync failed"));
+			refs.badgeEl.setText(tr("同步失败", "Sync failed"));
 		} else {
-			badge.setText(tr("空闲", "Idle"));
+			refs.badgeEl.setText(tr("空闲", "Idle"));
 		}
 
 		if (snap.status === "syncing") {
-			const pct = snap.total > 0 ? Math.min(100, Math.round((snap.current / snap.total) * 100)) : 15;
-			const barOuter = card.createDiv({ cls: "cloud-sync-progress-track" });
-			const barInner = barOuter.createDiv({ cls: "cloud-sync-progress-bar" });
-			barInner.style.width = `${pct}%`;
-
+			refs.progressWrapEl.toggleClass("cloud-sync-hidden", false);
+			const determinate = snap.total > 0;
+			const pct = determinate ? Math.min(100, Math.round((snap.current / snap.total) * 100)) : 0;
+			refs.progressBarEl.toggleClass("is-indeterminate", !determinate);
+			if (determinate) {
+				refs.progressBarEl.style.width = `${pct}%`;
+				refs.progressTrackEl.setAttribute("aria-valuenow", String(pct));
+			} else {
+				refs.progressBarEl.style.width = "";
+				refs.progressTrackEl.removeAttribute("aria-valuenow");
+			}
 			const chunkPart = snap.chunkTotal
 				? tr(
 						` (分片 ${snap.chunkCurrent ?? 0}/${snap.chunkTotal})`,
@@ -769,16 +1081,21 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 				snap.total > 0
 					? `${formatPhaseLabel(snap.phase)}: ${snap.current}/${snap.total}${chunkPart}${snap.currentPath ? ` · ${snap.currentPath}` : ""}`
 					: `${formatPhaseLabel(snap.phase)}...`;
-			card.createDiv({ cls: "cloud-sync-progress-text", text: progressText });
+			refs.progressTextEl.setText(progressText);
+		} else {
+			refs.progressWrapEl.toggleClass("cloud-sync-hidden", true);
 		}
 
-		const grid = card.createDiv({ cls: "cloud-sync-meta-grid" });
-		grid.createDiv({
-			text: tr(`已追踪文件：${trackedCount} 个`, `Tracked files: ${trackedCount}`),
-		});
-		grid.createDiv({
-			text: tr(`同步游标：seq=${this.plugin.syncState.lastSeq}`, `Cursor: seq=${this.plugin.syncState.lastSeq}`),
-		});
+		refs.trackedEl.setText(
+			tr(`已追踪文件：${trackedCount} 个`, `Tracked files: ${trackedCount}`),
+		);
+		refs.cursorEl.setText(
+			tr(
+				`同步游标：seq=${this.plugin.syncState.lastSeq}`,
+				`Cursor: seq=${this.plugin.syncState.lastSeq}`,
+			),
+		);
+
 		const rtState = this.plugin.getRealtimeState();
 		const rtLabel =
 			rtState === "connected"
@@ -788,32 +1105,34 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 					: this.plugin.settings.realtimeSyncEnabled && !this.plugin.settings.autoSyncPaused
 						? tr("实时推送：未连接", "Realtime: disconnected")
 						: tr("实时推送：已关闭", "Realtime: off");
-		grid.createSpan({ cls: `cloud-sync-rt-pill is-${rtState}`, text: rtLabel });
-		grid.createDiv({
-			text: tr(
-				`上次同步：${snap.lastSyncAt ? new Date(snap.lastSyncAt).toLocaleString() : "尚未同步"}`,
-				`Last synced: ${snap.lastSyncAt ? new Date(snap.lastSyncAt).toLocaleString() : "Never"}`,
+		refs.rtPillEl.className = `cloud-sync-rt-pill is-${rtState}`;
+		refs.rtPillEl.setText(rtLabel);
+
+		refs.lastSyncEl.setText(
+			tr(
+				`上次同步：${snap.lastSyncAt ? formatLocaleDateTime(snap.lastSyncAt) : "尚未同步"}`,
+				`Last synced: ${snap.lastSyncAt ? formatLocaleDateTime(snap.lastSyncAt) : "Never"}`,
 			),
-		});
+		);
 
 		const effectiveStats = snap.lastChangeStats ?? snap.lastStats;
 		const effectiveAt = snap.lastChangeAt ?? snap.lastSyncAt;
 		if (effectiveStats) {
-			const s = effectiveStats;
 			const timeTag = effectiveAt
 				? tr(`（${formatLogTimestamp(effectiveAt)}）`, ` (${formatLogTimestamp(effectiveAt)})`)
 				: "";
-			card.createDiv({
-				cls: "cloud-sync-stats-line",
-				text: tr(
-					`最近更新${timeTag}：${formatSyncSummaryParts(s)}`,
-					`Last changes${timeTag}: ${formatSyncSummaryParts(s)}`,
+			refs.statsLineEl.toggleClass("cloud-sync-hidden", false);
+			refs.statsLineEl.setText(
+				tr(
+					`最近更新${timeTag}：${formatSyncSummaryParts(effectiveStats)}`,
+					`Last changes${timeTag}: ${formatSyncSummaryParts(effectiveStats)}`,
 				),
-			});
+			);
+		} else {
+			refs.statsLineEl.toggleClass("cloud-sync-hidden", true);
 		}
 
 		const quota = this.plugin.getCachedQuota();
-		const quotaBox = card.createDiv({ cls: "cloud-sync-quota-box" });
 		if (quota) {
 			const sourceLabel =
 				quota.source === "cloudflare-api"
@@ -821,49 +1140,70 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 					: tr("D1 估算", "D1 estimate");
 			const stopPct = this.plugin.settings.quotaStopPercent;
 			const limitSuffix = stopPct > 0 ? tr(` · 上限 ${stopPct}%`, ` · limit ${stopPct}%`) : "";
-			quotaBox.createDiv({
-				cls: "cloud-sync-quota-text",
-				text: tr(
+			refs.quotaTextEl.setText(
+				tr(
 					`R2 已用额度：${formatQuotaBytes(quota.usedBytes)} / ${formatQuotaBytes(quota.freeQuotaBytes)}（${quota.usedPercent.toFixed(1)}% · ${quota.objectCount} 个对象 · ${sourceLabel}${limitSuffix}）`,
 					`R2 usage: ${formatQuotaBytes(quota.usedBytes)} / ${formatQuotaBytes(quota.freeQuotaBytes)} (${quota.usedPercent.toFixed(1)}% · ${quota.objectCount} objects · ${sourceLabel}${limitSuffix})`,
 				),
-			});
-			const barTrack = quotaBox.createDiv({ cls: "cloud-sync-quota-track" });
-			const barFill = barTrack.createDiv({ cls: "cloud-sync-quota-bar" });
-			barFill.style.width = `${Math.max(1, Math.min(100, quota.usedPercent))}%`;
-			if (stopPct > 0 && quota.usedPercent >= stopPct) {
-				barFill.addClass("is-danger");
-			} else if (quota.usedPercent >= 80) {
-				barFill.addClass("is-warning");
-			}
+			);
+			const clampedPct = Math.max(0, Math.min(100, quota.usedPercent));
+			const fillPct = clampedPct > 0 ? Math.max(1, clampedPct) : 0;
+			refs.quotaTrackEl.toggleClass("cloud-sync-hidden", false);
+			refs.quotaTrackEl.setAttribute("aria-valuenow", String(Math.round(clampedPct)));
+			refs.quotaFillEl.style.width = `${fillPct}%`;
+			const isDanger = stopPct > 0 && quota.usedPercent >= stopPct;
+			const isWarning = !isDanger && quota.usedPercent >= 80;
+			refs.quotaFillEl.toggleClass("is-danger", isDanger);
+			refs.quotaFillEl.toggleClass("is-warning", isWarning);
 			if (quota.apiError) {
-				quotaBox.createDiv({
-					cls: "cloud-sync-rev-meta",
-					text: tr(
+				refs.quotaApiErrEl.toggleClass("cloud-sync-hidden", false);
+				refs.quotaApiErrEl.setText(
+					tr(
 						`官方统计暂不可用（${quota.apiError}），当前显示 D1 估算值。`,
 						`Cloudflare metrics unavailable (${quota.apiError}); showing D1 estimate.`,
 					),
-				});
+				);
+			} else {
+				refs.quotaApiErrEl.toggleClass("cloud-sync-hidden", true);
 			}
 		} else {
-			quotaBox.createDiv({
-				cls: "cloud-sync-quota-text",
-				text: tr("R2 已用额度：尚未获取", "R2 usage: not loaded"),
-			});
+			refs.quotaTextEl.setText(tr("R2 已用额度：尚未获取", "R2 usage: not loaded"));
+			refs.quotaTrackEl.toggleClass("cloud-sync-hidden", true);
+			refs.quotaApiErrEl.toggleClass("cloud-sync-hidden", true);
 		}
 
 		if (snap.lastError) {
-			card.createDiv({
-				cls: "cloud-sync-error-box",
-				text: tr(`最近错误：${snap.lastError}`, `Last error: ${snap.lastError}`),
-			});
+			refs.errorBoxEl.toggleClass("cloud-sync-hidden", false);
+			const nextErrText = tr(`最近错误：${snap.lastError}`, `Last error: ${snap.lastError}`);
+			if (refs.errorBoxEl.textContent !== nextErrText) {
+				refs.errorBoxEl.setText(nextErrText);
+			}
+		} else {
+			refs.errorBoxEl.toggleClass("cloud-sync-hidden", true);
 		}
 
 		if (snap.logs.length > 0) {
-			const logBox = card.createDiv({ cls: "cloud-sync-log-box is-compact" });
-			for (const entry of [...snap.logs].slice(-8).reverse()) {
-				const row = logBox.createDiv({ cls: `cloud-sync-log-row is-${entry.level}` });
-				row.setText(`[${formatLogTimestamp(entry.time)}] ${entry.message}`);
+			refs.logBoxEl.toggleClass("cloud-sync-hidden", false);
+			const recent = snap.logs.slice(-8);
+			const tail = recent[recent.length - 1];
+			const logKey = `${locale}|${snap.logs.length}|${tail?.time ?? 0}|${tail?.message ?? ""}`;
+			if (logKey !== this.lastStatusLogKey) {
+				this.lastStatusLogKey = logKey;
+				const prevScrollTop = refs.logBoxEl.scrollTop;
+				refs.logBoxEl.empty();
+				for (const entry of [...recent].reverse()) {
+					const row = refs.logBoxEl.createDiv({ cls: `cloud-sync-log-row is-${entry.level}` });
+					row.setText(`[${formatLogTimestamp(entry.time)}] ${entry.message}`);
+				}
+				if (prevScrollTop > 4) {
+					refs.logBoxEl.scrollTop = prevScrollTop;
+				}
+			}
+		} else {
+			refs.logBoxEl.toggleClass("cloud-sync-hidden", true);
+			if (this.lastStatusLogKey !== "") {
+				this.lastStatusLogKey = "";
+				refs.logBoxEl.empty();
 			}
 		}
 	}

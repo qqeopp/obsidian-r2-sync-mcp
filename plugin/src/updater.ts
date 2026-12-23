@@ -1,9 +1,12 @@
 import { requestUrl, type RequestUrlParam, type RequestUrlResponse } from "obsidian";
-import { tr } from "./i18n";
+import { formatLocaleDateTime, tr } from "./i18n";
 
 export const DEFAULT_UPDATE_REPO = "qqeopp/obsidian-r2-sync-mcp";
 
 const GITHUB_API_BASE = "https://api.github.com";
+const GITHUB_API_VERSION = "2022-11-28";
+export const API_REQUEST_TIMEOUT_MS = 15_000;
+export const ASSET_DOWNLOAD_TIMEOUT_MS = 30_000;
 const MAX_MANIFEST_BYTES = 64 * 1024;
 const MAX_MAIN_JS_BYTES = 10 * 1024 * 1024;
 const MAX_STYLES_CSS_BYTES = 1 * 1024 * 1024;
@@ -155,6 +158,60 @@ interface GitHubReleasePayload {
 	assets?: unknown;
 }
 
+function getHeaderCaseInsensitive(
+	headers: Record<string, string> | undefined,
+	name: string,
+): string | null {
+	if (!headers) return null;
+	const target = name.toLowerCase();
+	for (const [k, v] of Object.entries(headers)) {
+		if (k.toLowerCase() === target && typeof v === "string") {
+			return v.trim();
+		}
+	}
+	return null;
+}
+
+async function fetchWithTimeout(
+	fetcher: RequestUrlLike,
+	params: RequestUrlParam,
+	timeoutMs: number,
+	label: string,
+): Promise<RequestUrlResponse> {
+	if (
+		!(timeoutMs > 0) ||
+		typeof window === "undefined" ||
+		typeof window.setTimeout !== "function"
+	) {
+		return fetcher(params);
+	}
+	let timerId: number | null = null;
+	const requestPromise = fetcher(params);
+	const timeoutPromise = new Promise<never>((_resolve, reject) => {
+		timerId = window.setTimeout(() => {
+			timerId = null;
+			const secs = Math.max(1, Math.round(timeoutMs / 1000));
+			reject(
+				new Error(
+					tr(
+						`请求 ${label} 超时（超过 ${secs} 秒），请检查网络连接。`,
+						`Timed out requesting ${label} after ${secs}s; check your network connection.`,
+					),
+				),
+			);
+		}, timeoutMs);
+	});
+	// Prevent unhandled rejection if request settles after timeout wins.
+	requestPromise.catch(() => {});
+	try {
+		return await Promise.race([requestPromise, timeoutPromise]);
+	} finally {
+		if (timerId !== null) {
+			window.clearTimeout(timerId);
+		}
+	}
+}
+
 function findAssetUrl(assets: GitHubReleaseAsset[], targetName: string): string | null {
 	for (const asset of assets) {
 		if (asset.name === targetName && typeof asset.browser_download_url === "string") {
@@ -172,34 +229,63 @@ export async function checkForPluginUpdate(
 	options?: {
 		repo?: string;
 		fetcher?: RequestUrlLike;
+		timeoutMs?: number;
 	},
 ): Promise<PluginUpdateReleaseInfo> {
 	const repo = options?.repo?.trim() || DEFAULT_UPDATE_REPO;
 	const fetcher = options?.fetcher ?? requestUrl;
+	const timeoutMs = options?.timeoutMs ?? API_REQUEST_TIMEOUT_MS;
 	const apiUrl = `${GITHUB_API_BASE}/repos/${repo}/releases/latest`;
 
-	const res = await fetcher({
-		url: apiUrl,
-		method: "GET",
-		headers: {
-			Accept: "application/vnd.github+json",
+	const res = await fetchWithTimeout(
+		fetcher,
+		{
+			url: apiUrl,
+			method: "GET",
+			headers: {
+				Accept: "application/vnd.github+json",
+				"X-GitHub-Api-Version": GITHUB_API_VERSION,
+			},
+			throw: false,
 		},
-		throw: false,
-	});
+		timeoutMs,
+		"GitHub API",
+	);
 
 	if (res.status === 404) {
 		throw new Error(
 			tr(
 				`GitHub 仓库 ${repo} 尚未发布任何 Release。`,
-				`No GitHub Release found for ${repo}.`,
+				`No GitHub release found for ${repo}.`,
 			),
 		);
 	}
 	if (res.status === 403 || res.status === 429) {
+		const remaining = getHeaderCaseInsensitive(res.headers, "x-ratelimit-remaining");
+		const resetRaw = getHeaderCaseInsensitive(res.headers, "x-ratelimit-reset");
+		const isRateLimit = res.status === 429 || remaining === null || remaining === "0";
+		if (isRateLimit) {
+			const resetSec = resetRaw && /^\d+$/.test(resetRaw) ? Number(resetRaw) : NaN;
+			if (Number.isFinite(resetSec) && resetSec > 0) {
+				const resetAt = formatLocaleDateTime(resetSec * 1000);
+				throw new Error(
+					tr(
+						`GitHub API 访问频率受限，请在 ${resetAt} 后重试。`,
+						`GitHub API rate limit reached; try again after ${resetAt}.`,
+					),
+				);
+			}
+			throw new Error(
+				tr(
+					"GitHub API 访问频率受限，请稍后再试。",
+					"GitHub API rate limit reached; please try again later.",
+				),
+			);
+		}
 		throw new Error(
 			tr(
-				"GitHub API 访问频率受限，请稍后再试。",
-				"GitHub API rate limit reached; please try again later.",
+				"GitHub API 访问被拒绝（HTTP 403），请检查网络或代理设置。",
+				"GitHub API access denied (HTTP 403); check network or proxy restrictions.",
 			),
 		);
 	}
@@ -217,12 +303,12 @@ export async function checkForPluginUpdate(
 		payload = res.json as GitHubReleasePayload | null;
 	} catch {
 		throw new Error(
-			tr("GitHub Release 响应格式无效。", "Invalid GitHub Release response payload."),
+			tr("GitHub Release 响应格式无效。", "Invalid GitHub release response payload."),
 		);
 	}
-	if (!payload || typeof payload !== "object") {
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
 		throw new Error(
-			tr("GitHub Release 响应格式无效。", "Invalid GitHub Release response payload."),
+			tr("GitHub Release 响应格式无效。", "Invalid GitHub release response payload."),
 		);
 	}
 
@@ -283,17 +369,23 @@ async function downloadTextAsset(
 	name: string,
 	maxBytes: number,
 	fetcher: RequestUrlLike,
+	timeoutMs: number,
 ): Promise<string> {
 	if (!isTrustedGitHubDownloadUrl(url)) {
 		throw new Error(
 			tr(`拒绝从不受信任的地址下载 ${name}。`, `Refused to download ${name} from an untrusted URL.`),
 		);
 	}
-	const res = await fetcher({
-		url,
-		method: "GET",
-		throw: false,
-	});
+	const res = await fetchWithTimeout(
+		fetcher,
+		{
+			url,
+			method: "GET",
+			throw: false,
+		},
+		timeoutMs,
+		name,
+	);
 	if (res.status !== 200) {
 		throw new Error(
 			tr(
@@ -323,6 +415,40 @@ async function downloadTextAsset(
 	return text;
 }
 
+async function readExistingBackup(
+	adapter: PluginUpdateAdapterLike,
+	path: string,
+	label: string,
+): Promise<{ existed: boolean; content: string | null }> {
+	const existed = await adapter.exists(path);
+	if (!existed) {
+		return { existed: false, content: null };
+	}
+	let readError: unknown = null;
+	const content = await adapter.read(path).catch((err: unknown) => {
+		readError = err;
+		return null;
+	});
+	if (readError !== null || content === null) {
+		const msg =
+			readError instanceof Error
+				? readError.message
+				: typeof readError === "string"
+					? readError
+					: "unknown error";
+		throw Object.assign(
+			new Error(
+				tr(
+					`更新前备份现有 ${label} 失败，已中止更新：${msg}`,
+					`Failed to back up existing ${label} before update; update aborted: ${msg}`,
+				),
+			),
+			{ cause: readError },
+		);
+	}
+	return { existed: true, content };
+}
+
 export async function installPluginUpdate(
 	release: PluginUpdateReleaseInfo,
 	context: {
@@ -331,9 +457,11 @@ export async function installPluginUpdate(
 		appVersion?: string;
 		adapter: PluginUpdateAdapterLike;
 		fetcher?: RequestUrlLike;
+		timeoutMs?: number;
 	},
 ): Promise<InstallPluginUpdateResult> {
 	const fetcher = context.fetcher ?? requestUrl;
+	const timeoutMs = context.timeoutMs ?? ASSET_DOWNLOAD_TIMEOUT_MS;
 	const pluginDir = context.pluginDir.replace(/\\/g, "/").replace(/\/+$/, "");
 	if (!pluginDir) {
 		throw new Error(
@@ -347,11 +475,12 @@ export async function installPluginUpdate(
 		"manifest.json",
 		MAX_MANIFEST_BYTES,
 		fetcher,
+		timeoutMs,
 	);
 	let parsedManifest: Record<string, unknown>;
 	try {
 		const parsed = JSON.parse(manifestText) as unknown;
-		if (!parsed || typeof parsed !== "object") {
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
 			throw new Error("not an object");
 		}
 		parsedManifest = parsed as Record<string, unknown>;
@@ -404,8 +533,9 @@ export async function installPluginUpdate(
 		"main.js",
 		MAX_MAIN_JS_BYTES,
 		fetcher,
+		timeoutMs,
 	);
-	if (mainJsText.length < 256) {
+	if (mainJsText.trim().length < 256) {
 		throw new Error(
 			tr("下载的 main.js 内容过短，已中止更新。", "Downloaded main.js is unexpectedly short; update aborted."),
 		);
@@ -418,10 +548,11 @@ export async function installPluginUpdate(
 			"styles.css",
 			MAX_STYLES_CSS_BYTES,
 			fetcher,
+			timeoutMs,
 		);
 	}
 
-	// Step 2: Persist assets cleanly (never touching data.json), backing up existing files for rollback
+	// Step 2: Back up all target files before writing (never touching data.json); abort if any backup fails
 	const manifestPath = `${pluginDir}/manifest.json`;
 	const mainJsPath = `${pluginDir}/main.js`;
 	const stylesPath = `${pluginDir}/styles.css`;
@@ -430,33 +561,45 @@ export async function installPluginUpdate(
 		await context.adapter.mkdir(pluginDir);
 	}
 
-	const previousMainJs = (await context.adapter.exists(mainJsPath))
-		? await context.adapter.read(mainJsPath).catch(() => null)
-		: null;
-	const hadPreviousStyles =
-		stylesCssText !== null ? await context.adapter.exists(stylesPath) : false;
-	const previousStylesCss = hadPreviousStyles
-		? await context.adapter.read(stylesPath).catch(() => null)
-		: null;
+	const manifestBackup = await readExistingBackup(context.adapter, manifestPath, "manifest.json");
+	const mainJsBackup = await readExistingBackup(context.adapter, mainJsPath, "main.js");
+	const stylesBackup =
+		stylesCssText !== null
+			? await readExistingBackup(context.adapter, stylesPath, "styles.css")
+			: { existed: false, content: null };
 
-	let wroteStyles = false;
-	let wroteMainJs = false;
+	// Mark each file as attempted BEFORE calling write() so partial-write failures always roll back.
+	let attemptedStyles = false;
+	let attemptedMainJs = false;
+	let attemptedManifest = false;
 	try {
 		if (stylesCssText !== null) {
+			attemptedStyles = true;
 			await context.adapter.write(stylesPath, stylesCssText);
-			wroteStyles = true;
 		}
+		attemptedMainJs = true;
 		await context.adapter.write(mainJsPath, mainJsText);
-		wroteMainJs = true;
+		attemptedManifest = true;
 		await context.adapter.write(manifestPath, manifestText);
 	} catch (err) {
-		if (wroteMainJs && previousMainJs !== null) {
-			await context.adapter.write(mainJsPath, previousMainJs).catch(() => {});
+		if (attemptedManifest) {
+			if (manifestBackup.content !== null) {
+				await context.adapter.write(manifestPath, manifestBackup.content).catch(() => {});
+			} else if (!manifestBackup.existed && context.adapter.remove) {
+				await context.adapter.remove(manifestPath).catch(() => {});
+			}
 		}
-		if (wroteStyles) {
-			if (previousStylesCss !== null) {
-				await context.adapter.write(stylesPath, previousStylesCss).catch(() => {});
-			} else if (!hadPreviousStyles && context.adapter.remove) {
+		if (attemptedMainJs) {
+			if (mainJsBackup.content !== null) {
+				await context.adapter.write(mainJsPath, mainJsBackup.content).catch(() => {});
+			} else if (!mainJsBackup.existed && context.adapter.remove) {
+				await context.adapter.remove(mainJsPath).catch(() => {});
+			}
+		}
+		if (attemptedStyles) {
+			if (stylesBackup.content !== null) {
+				await context.adapter.write(stylesPath, stylesBackup.content).catch(() => {});
+			} else if (!stylesBackup.existed && context.adapter.remove) {
 				await context.adapter.remove(stylesPath).catch(() => {});
 			}
 		}

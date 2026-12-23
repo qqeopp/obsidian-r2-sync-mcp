@@ -1,6 +1,6 @@
 {
   "name": "cloudflare-r2-sync-plugin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "MIT",
   "description": "Delta-based Cloudflare R2/D1 sync plugin paired with Cloud Remote MCP.",

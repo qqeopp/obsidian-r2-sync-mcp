@@ -9,9 +9,12 @@ const PLACEHOLDER_SECRETS = new Set([
 	"change-me",
 ]);
 
+export function normalizeSecret(secret: string | undefined | null): string {
+	return typeof secret === "string" ? secret.trim() : "";
+}
+
 export function isConfiguredSecretValid(secret: string | undefined | null): secret is string {
-	if (typeof secret !== "string") return false;
-	const trimmed = secret.trim();
+	const trimmed = normalizeSecret(secret);
 	if (trimmed.length < MIN_SECRET_LENGTH) return false;
 	if (PLACEHOLDER_SECRETS.has(trimmed.toLowerCase())) return false;
 	return true;

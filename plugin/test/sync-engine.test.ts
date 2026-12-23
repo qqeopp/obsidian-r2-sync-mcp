@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { QuotaExceededApiError } from "../src/api-client";
 import { sha256Hex } from "../src/crypto";
-import { threeWayMerge } from "../src/merge";
+import { isMergeableTextFile, threeWayMerge } from "../src/merge";
 import {
 	buildConflictPath,
 	type ChunkProgressCallback,
 	type DeleteFileResult,
 	hasUnsafePathSegment,
+	hasWindowsIllegalPathSegment,
 	MassDeleteGuardError,
 	type MoveFileResult,
 	type PutFileResult,
@@ -29,7 +30,7 @@ function toBuf(text: string): ArrayBuffer {
 }
 
 function fromBuf(buf: ArrayBuffer): string {
-	return new TextDecoder().decode(new Uint8Array(buf));
+	return new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(buf));
 }
 
 class MemoryVaultIO implements SyncVaultIO {
@@ -37,6 +38,7 @@ class MemoryVaultIO implements SyncVaultIO {
 	mtimes = new Map<string, number>();
 	readBinaryCalls: string[] = [];
 	listEntries?: () => Promise<Array<{ path: string; size?: number; mtime?: number }>>;
+	isCaseInsensitive?: () => Promise<boolean> | boolean;
 
 	seed(path: string, content: string, mtime = 1000) {
 		this.files.set(path, toBuf(content));
@@ -1230,5 +1232,425 @@ describe("SyncEngine", () => {
 			{ state: "start", direction: "download", path: "Docs/big.pdf", sizeBytes: 8192 },
 			{ state: "end", direction: "download", path: "Docs/big.pdf", sizeBytes: 8192 },
 		]);
+	});
+
+	it("protects newly pulled files from remote deletion during vault.getFiles() index lag and ignores dotfiles", async () => {
+		expect(shouldIgnorePath(".gitignore", [])).toBe(true);
+		expect(shouldIgnorePath(".github/workflows/ci.yml", [])).toBe(true);
+
+		const server = new MemoryServerTransport();
+		await server.applyRemote("Inbox/new-from-remote.md", "fresh content");
+		await server.applyRemote("Inbox/remove-me.md", "old content");
+
+		const vault = new MemoryVaultIO();
+		vault.seed("Inbox/remove-me.md", "old content", 1000);
+		const initEngine = new SyncEngine(vault, server, { deviceId: "mac", ignoredPaths: [] });
+		const state = (await initEngine.runSync({ lastSeq: 0, syncedFiles: {} })).nextState;
+
+		await server.applyRemote("Inbox/lagged-pull.md", "brand new note");
+		server.deleteRemoteDirectly("Inbox/remove-me.md");
+		server.deleteCalls = [];
+
+		// Simulate Obsidian's vault.getFiles() lagging behind adapter writes & deletes:
+		// listEntries omits the newly pulled file and still includes the deleted file!
+		vault.listEntries = async () => [
+			{ path: "Inbox/new-from-remote.md", size: 13, mtime: vault.mtimes.get("Inbox/new-from-remote.md") ?? 1000 },
+			{ path: "Inbox/remove-me.md", size: 11, mtime: 1000 },
+		];
+
+		const res = await initEngine.runSync(state);
+		expect(res.stats.pulled).toBe(1);
+		expect(res.stats.deletedLocal).toBe(1);
+		expect(res.stats.deletedRemote).toBe(0);
+		expect(res.stats.errors).toEqual([]);
+		expect(server.deleteCalls).toEqual([]);
+		expect(server.records.get("Inbox/lagged-pull.md")?.meta.deleted).toBe(0);
+	});
+
+	it("enforces strict pull-only mode even when ConcurrentLocalEditError defers a file or a mergeable file conflicts", async () => {
+		const baseServer = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.seed("Notes/doc.md", "Line 1\nLine 2\nLine 3\n", 1000);
+		vault.seed("Notes/local-unsynced.md", "must not upload", 1000);
+
+		const initEngine = new SyncEngine(vault, baseServer, { deviceId: "mac", ignoredPaths: [] });
+		const state = (await initEngine.runSync({ lastSeq: 0, syncedFiles: {} })).nextState;
+
+		// Setup both a mergeable conflict and an active edit during pull
+		await baseServer.applyRemote("Notes/doc.md", "Line 1\nLine 2\nLine 3 (remote)\n");
+		await baseServer.applyRemote("Notes/defer.md", "remote defer\n");
+		vault.seed("Notes/doc.md", "Line 1 (local)\nLine 2\nLine 3\n", 2000);
+		vault.seed("Notes/defer.md", "local defer 1\n", 2000);
+		vault.seed("Notes/local-only-2.md", "never push in pull-only", 2000);
+		baseServer.putCalls = [];
+		baseServer.deleteCalls = [];
+
+		const raceTransport: SyncTransport = {
+			getChanges: (s) => baseServer.getChanges(s),
+			putFile: (p, d, b, o) => baseServer.putFile(p, d, b, o),
+			deleteFile: (p, b) => baseServer.deleteFile(p, b),
+			getRevisionText: (p, v) => baseServer.getRevisionText(p, v),
+			downloadFile: async (p, o) => {
+				const buf = await baseServer.downloadFile(p, o);
+				if (p === "Notes/defer.md") {
+					vault.seed("Notes/defer.md", "local defer 2\n", 5000);
+				}
+				return buf;
+			},
+		};
+
+		const pullOnlyEngine = new SyncEngine(vault, raceTransport, {
+			deviceId: "mac",
+			ignoredPaths: [],
+			mode: "pull-only",
+		});
+		const res = await pullOnlyEngine.runSync(state);
+		expect(baseServer.putCalls).toEqual([]);
+		expect(baseServer.deleteCalls).toEqual([]);
+		expect(res.stats.pushed).toBe(0);
+		expect(res.stats.merged).toBe(0);
+		expect(res.stats.conflicts).toBe(1);
+		expect(baseServer.records.has("Notes/local-only-2.md")).toBe(false);
+	});
+
+	it("handles case-insensitive FS collisions without clobbering or deleting remote twins", async () => {
+		const server = new MemoryServerTransport();
+		await server.applyRemote("Notes/foo.md", "lower content");
+		await server.applyRemote("Notes/Foo.md", "upper content");
+
+		const vault = new MemoryVaultIO();
+		vault.isCaseInsensitive = () => true;
+
+		const engine = new SyncEngine(vault, server, { deviceId: "win", ignoredPaths: [] });
+		const res = await engine.runSync({ lastSeq: 0, syncedFiles: {} });
+
+		expect(res.stats.errors.some((e) => e.path === "Notes/foo.md" || e.path === "Notes/Foo.md")).toBe(true);
+		expect(server.deleteCalls).toEqual([]);
+		expect(server.records.get("Notes/foo.md")?.meta.deleted).toBe(0);
+		expect(server.records.get("Notes/Foo.md")?.meta.deleted).toBe(0);
+	});
+
+	it("moves local case-only renames cleanly on case-insensitive filesystems without duplicate uploads or collisions", async () => {
+		const server = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.isCaseInsensitive = () => true;
+		// Simulate NTFS/APFS case-insensitive exists() behavior
+		vault.exists = async (path: string) => {
+			const lower = path.toLowerCase();
+			for (const key of vault.files.keys()) {
+				if (key.toLowerCase() === lower) return true;
+			}
+			return false;
+		};
+		vault.listEntries = async () =>
+			[...vault.files.entries()].map(([path, buf]) => ({
+				path,
+				size: buf.byteLength,
+				mtime: vault.mtimes.get(path) ?? 1000,
+			}));
+
+		vault.seed("Notes/foo.md", "case-only rename payload\n", 1000);
+		const engine = new SyncEngine(vault, server, { deviceId: "win", ignoredPaths: [] });
+		const first = await engine.runSync({ lastSeq: 0, syncedFiles: {} });
+		expect(first.stats.pushed).toBe(1);
+
+		// Locally rename Notes/foo.md -> Notes/Foo.md (offline rename, no pendingRenames)
+		await vault.remove("Notes/foo.md");
+		vault.seed("Notes/Foo.md", "case-only rename payload\n", 2000);
+		server.putCalls = [];
+		server.deleteCalls = [];
+		server.moveCalls = [];
+
+		const second = await engine.runSync(first.nextState);
+		expect(second.stats.moved).toBe(1);
+		expect(second.stats.pushed).toBe(0);
+		expect(second.stats.deletedRemote).toBe(0);
+		expect(second.stats.errors).toEqual([]);
+		expect(server.moveCalls).toEqual([{ fromPath: "Notes/foo.md", toPath: "Notes/Foo.md" }]);
+		expect(second.nextState.syncedFiles["Notes/foo.md"]).toBeUndefined();
+		expect(second.nextState.syncedFiles["Notes/Foo.md"]).toBeDefined();
+
+		// Follow-up sync must remain completely clean with zero case collisions
+		const third = await engine.runSync(second.nextState);
+		expect(third.stats.errors).toEqual([]);
+		expect(third.stats.pushed).toBe(0);
+		expect(third.stats.moved).toBe(0);
+		expect(third.stats.pulled).toBe(0);
+	});
+
+	it("protects locally moved files from remote deletion when uploads are quota-blocked", async () => {
+		const server = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.listEntries = async () =>
+			[...vault.files.entries()].map(([path, buf]) => ({
+				path,
+				size: buf.byteLength,
+				mtime: vault.mtimes.get(path) ?? 1000,
+			}));
+		vault.seed("Folder/old.md", "valuable renamed content\n", 1000);
+
+		const initEngine = new SyncEngine(vault, server, { deviceId: "mac", ignoredPaths: [] });
+		const state = (await initEngine.runSync({ lastSeq: 0, syncedFiles: {} })).nextState;
+
+		await vault.remove("Folder/old.md");
+		vault.seed("Archive/new.md", "valuable renamed content\n", 2000);
+		server.deleteCalls = [];
+		server.putCalls = [];
+
+		const quotaEngine = new SyncEngine(vault, server, {
+			deviceId: "mac",
+			ignoredPaths: [],
+			blockUploads: true,
+		});
+		const res = await quotaEngine.runSync(state);
+		expect(res.stats.deletedRemote).toBe(0);
+		expect(server.deleteCalls).toEqual([]);
+		expect(server.records.get("Folder/old.md")?.meta.deleted).toBe(0);
+	});
+
+	it("deduplicates same-second conflict copies with -2 suffix and bounds long CJK filenames to <= 240 UTF-8 bytes", async () => {
+		const longCjk = `笔记/${"超长中文标题测试".repeat(30)}.md`;
+		const built = buildConflictPath(longCjk, "a".repeat(64), new Date(2026, 0, 1, 12, 0, 0));
+		const filename = built.slice(built.lastIndexOf("/") + 1);
+		expect(new TextEncoder().encode(filename).byteLength).toBeLessThanOrEqual(240);
+		expect(filename.endsWith(".md")).toBe(true);
+
+		// Same-second collision test
+		const server = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.seed("Notes/dup.md", "base", 1000);
+		const initEngine = new SyncEngine(vault, server, { deviceId: "dev", ignoredPaths: [] });
+		const state = (await initEngine.runSync({ lastSeq: 0, syncedFiles: {} })).nextState;
+
+		// Pre-seed an existing conflict file for the current second
+		const existingConflict = buildConflictPath("Notes/dup.md", "dev", new Date());
+		vault.seed(existingConflict, "earlier conflict copy", 1500);
+
+		await server.applyRemote("Notes/dup.md", "remote v2");
+		vault.seed("Notes/dup.md", "local v2", 2000);
+		await initEngine.runSync(state);
+
+		expect(vault.readText(existingConflict)).toBe("earlier conflict copy");
+		const conflictCopies = [...vault.files.keys()].filter((k) => k.includes("(conflict dev"));
+		expect(conflictCopies.length).toBeGreaterThanOrEqual(2);
+	});
+
+	it("threeWayMerge enforces adjacent-hunk conflict, preserves CRLF/BOM, caps DP memory, and handles edge inputs", async () => {
+		expect(isMergeableTextFile("a.md")).toBe(true);
+		expect(isMergeableTextFile("a.yaml")).toBe(true);
+		expect(isMergeableTextFile("a.png")).toBe(false);
+
+		// Adjacent full-file delete + end append must conflict (not silently drop local delete)
+		expect(threeWayMerge("a\nb", "", "a\nb\nc")).toEqual({ merged: "", hasConflict: true });
+		// Consecutive line edits with 0 context lines must conflict
+		expect(threeWayMerge("l1\nl2\nl3", "L1\nl2\nl3", "l1\nL2\nl3")).toEqual({
+			merged: "",
+			hasConflict: true,
+		});
+
+		// Majority CRLF preserved; single pasted CRLF doesn't flip LF file
+		const crlfMerged = threeWayMerge(
+			"L1\r\nL2\r\nL3\r\nL4\r\n",
+			"L1 local\r\nL2\r\nL3\r\nL4\r\n",
+			"L1\r\nL2\r\nL3\r\nL4 remote\r\n",
+		);
+		expect(crlfMerged).toEqual({
+			hasConflict: false,
+			merged: "L1 local\r\nL2\r\nL3\r\nL4 remote\r\n",
+		});
+		const mostlyLf = threeWayMerge(
+			"L1\nL2\nL3\nL4\nL5\n",
+			"L1 local\r\nL2\nL3\nL4\nL5\n",
+			"L1\nL2\nL3\nL4\nL5 remote\n",
+		);
+		expect(mostlyLf.hasConflict).toBe(false);
+		expect(mostlyLf.merged.includes("\r\n")).toBe(false);
+
+		// Empty inputs & DP cell budget cap (> 250_000 cells -> conflict fallback without OOM)
+		expect(threeWayMerge("", "local", "local")).toEqual({ merged: "local", hasConflict: false });
+		const bigBase = Array.from({ length: 600 }, (_, i) => `b-${i}`).join("\n");
+		const bigLocal = Array.from({ length: 600 }, (_, i) => `l-${i}`).join("\n");
+		const bigRemote = Array.from({ length: 600 }, (_, i) => `r-${i}`).join("\n");
+		expect(threeWayMerge(bigBase, bigLocal, bigRemote)).toEqual({ merged: "", hasConflict: true });
+
+		// BOM preserved during SyncEngine 3-way merge, and getRevisionText error falls back to conflict copy
+		const server = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.seed("Notes/bom.md", "\uFEFFLine 1\nLine 2\nLine 3\n", 1000);
+		const engine = new SyncEngine(vault, server, { deviceId: "mac", ignoredPaths: [] });
+		let state = (await engine.runSync({ lastSeq: 0, syncedFiles: {} })).nextState;
+
+		await server.applyRemote("Notes/bom.md", "\uFEFFLine 1\nLine 2\nLine 3 (remote)\n");
+		vault.seed("Notes/bom.md", "\uFEFFLine 1 (local)\nLine 2\nLine 3\n", 2000);
+		const mergeRes = await engine.runSync(state);
+		state = mergeRes.nextState;
+		expect(mergeRes.stats.merged).toBe(1);
+		expect(vault.readText("Notes/bom.md")?.startsWith("\uFEFF")).toBe(true);
+
+		// getRevisionText network failure falls back to conflict copy cleanly
+		await server.applyRemote("Notes/bom.md", "\uFEFFLine 1 (local)\nLine 2\nLine 3 (remote v2)\n");
+		vault.seed("Notes/bom.md", "\uFEFFLine 1 (local v2)\nLine 2\nLine 3 (remote)\n", 3000);
+		const flakyRevTransport: SyncTransport = {
+			getChanges: (s) => server.getChanges(s),
+			downloadFile: (p, o) => server.downloadFile(p, o),
+			putFile: (p, d, b, o) => server.putFile(p, d, b, o),
+			deleteFile: (p, b) => server.deleteFile(p, b),
+			getRevisionText: async () => {
+				throw new Error("Simulated 502 on revision fetch");
+			},
+		};
+		const fallbackEngine = new SyncEngine(vault, flakyRevTransport, { deviceId: "mac", ignoredPaths: [] });
+		const fbRes = await fallbackEngine.runSync(state);
+		expect(fbRes.stats.errors).toEqual([]);
+		expect(fbRes.stats.conflicts).toBe(1);
+	});
+
+	it("isolates checkpoint errors, avoids mutating caller state, handles Windows-illegal filenames, collapses chained renames, and ignores remote folder renames in mass-delete guard", async () => {
+		expect(hasWindowsIllegalPathSegment("Notes/What?.md")).toBe(true);
+		expect(hasWindowsIllegalPathSegment("Notes/CON.md")).toBe(true);
+		expect(hasWindowsIllegalPathSegment("Notes/normal.md")).toBe(false);
+
+		const server = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.listEntries = async () =>
+			[...vault.files.entries()].map(([path, buf]) => ({
+				path,
+				size: buf.byteLength,
+				mtime: vault.mtimes.get(path) ?? 1000,
+			}));
+
+		// Seed 10 notes
+		for (let i = 1; i <= 10; i++) {
+			vault.seed(`OldDir/note-${i}.md`, `Unique body ${i}\n`, 1000);
+		}
+		let checkpointCalls = 0;
+		const engine = new SyncEngine(vault, server, {
+			deviceId: "mac",
+			ignoredPaths: [],
+			onProgress: async () => {
+				checkpointCalls++;
+				if (checkpointCalls === 1) {
+					throw new Error("Transient data.json write error");
+				}
+			},
+		});
+		const initialState: SyncState = { lastSeq: 0, syncedFiles: {} };
+		const first = await engine.runSync(initialState);
+		expect(first.stats.pushed).toBe(10);
+		expect(checkpointCalls).toBeGreaterThanOrEqual(2);
+		expect(Object.keys(initialState.syncedFiles)).toHaveLength(0);
+
+		// Remote folder rename of 8/10 files (same sha256) must NOT trip MassDeleteGuardError
+		for (let i = 1; i <= 8; i++) {
+			server.deleteRemoteDirectly(`OldDir/note-${i}.md`);
+			await server.applyRemote(`NewDir/note-${i}.md`, `Unique body ${i}\n`);
+		}
+		const renamePullRes = await engine.runSync(first.nextState);
+		expect(renamePullRes.stats.deletedLocal).toBe(8);
+		expect(renamePullRes.stats.pulled).toBe(8);
+
+		// Transitive pendingRenames A -> B -> C collapses to single moveFile(A, C)
+		server.moveCalls = [];
+		await vault.remove("OldDir/note-9.md");
+		vault.seed("Archive/final-9.md", "Unique body 9\n", 3000);
+		const chainEngine = new SyncEngine(vault, server, {
+			deviceId: "mac",
+			ignoredPaths: [],
+			pendingRenames: new Map([
+				["OldDir/note-9.md", "Temp/mid-9.md"],
+				["Temp/mid-9.md", "Archive/final-9.md"],
+			]),
+		});
+		const chainRes = await chainEngine.runSync(renamePullRes.nextState);
+		expect(chainRes.stats.moved).toBe(1);
+		expect(server.moveCalls).toEqual([{ fromPath: "OldDir/note-9.md", toPath: "Archive/final-9.md" }]);
+
+		// Windows-illegal filename failing writeBinary logs error without wedging lastSeq
+		await server.applyRemote("Notes/What?.md", "question content");
+		await server.applyRemote("Notes/valid.md", "valid content");
+		const origWrite = vault.writeBinary.bind(vault);
+		vault.writeBinary = async (p, d) => {
+			if (p.includes("?")) throw new Error("EINVAL: invalid filename on Windows");
+			return origWrite(p, d);
+		};
+		const winRes = await engine.runSync(chainRes.nextState);
+		expect(winRes.stats.pulled).toBe(1);
+		expect(winRes.stats.errors.some((e) => e.path === "Notes/What?.md")).toBe(true);
+		expect(winRes.nextState.lastSeq).toBe(server.seq);
+	});
+
+	it("handles multi-page getChanges pagination, remote-delete-vs-local-modify, and oversized 409 push conflict", async () => {
+		const server = new MemoryServerTransport();
+		const vault = new MemoryVaultIO();
+		vault.seed("Notes/keep-local.md", "v1", 1000);
+		const init = await new SyncEngine(vault, server, { deviceId: "mac", ignoredPaths: [] }).runSync({
+			lastSeq: 0,
+			syncedFiles: {},
+		});
+
+		// Remote deletes keep-local.md while local modifies it -> local survives and re-uploads
+		server.deleteRemoteDirectly("Notes/keep-local.md");
+		vault.seed("Notes/keep-local.md", "v2 local edit", 2000);
+		await server.applyRemote("Notes/page1.md", "p1");
+		await server.applyRemote("Notes/page2.md", "p2");
+
+		// Multi-page transport returning 1 change per page + non-advancing guard
+		const pagedTransport: SyncTransport = {
+			getChanges: async (since) => {
+				const all = (await server.getChanges(since)).changes;
+				const first = all[0];
+				if (!first) return { latestSeq: server.seq, hasMore: false, changes: [] };
+				return {
+					latestSeq: server.seq,
+					hasMore: all.length > 1,
+					changes: [first],
+				};
+			},
+			downloadFile: (p, o) => server.downloadFile(p, o),
+			putFile: (p, d, b, o) => server.putFile(p, d, b, o),
+			deleteFile: (p, b) => server.deleteFile(p, b),
+		};
+
+		const pagedEngine = new SyncEngine(vault, pagedTransport, { deviceId: "mac", ignoredPaths: [] });
+		const res = await pagedEngine.runSync(init.nextState);
+		expect(res.stats.pulled).toBe(2);
+		expect(res.stats.pushed).toBe(1);
+		expect(vault.readText("Notes/keep-local.md")).toBe("v2 local edit");
+		expect(server.records.get("Notes/keep-local.md")?.meta.deleted).toBe(0);
+
+		// Oversized 409 conflict during push must NOT call downloadFile
+		let downloadCalled = false;
+		const bigConflictTransport: SyncTransport = {
+			getChanges: async () => ({ latestSeq: 0, hasMore: false, changes: [] }),
+			downloadFile: async () => {
+				downloadCalled = true;
+				return new ArrayBuffer(0);
+			},
+			deleteFile: async () => ({ status: "ok", file: null, alreadyDeleted: true }),
+			putFile: async () => ({
+				status: "conflict",
+				current: {
+					path: "Notes/small.md",
+					sha256: "f".repeat(64),
+					size: 100 * 1024 * 1024,
+					content_type: "application/octet-stream",
+					version: 2,
+					seq: 99,
+					deleted: 0,
+					updated_at: 1000,
+					updated_by: "other",
+				},
+			}),
+		};
+		const smallVault = new MemoryVaultIO();
+		smallVault.seed("Notes/small.md", "tiny local", 1000);
+		const cappedEngine = new SyncEngine(smallVault, bigConflictTransport, {
+			deviceId: "mac",
+			ignoredPaths: [],
+			maxFileSizeBytes: 10 * 1024 * 1024,
+		});
+		const cappedRes = await cappedEngine.runSync({ lastSeq: 0, syncedFiles: {} });
+		expect(downloadCalled).toBe(false);
+		expect(cappedRes.stats.skippedTooLarge).toBe(1);
 	});
 });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { sha256Hex } from "../src/crypto";
 import {
+	basenameOf,
 	evaluateSyncTokenStrength,
 	formatBytes,
 	formatDurationMs,
@@ -14,6 +15,7 @@ import {
 	parseBoundedNumber,
 	sanitizeDeviceId,
 	toWebSocketBaseUrl,
+	truncateLabel,
 	validateServerUrl,
 } from "../src/format";
 import { setLocale } from "../src/i18n";
@@ -381,5 +383,72 @@ describe("plugin utilities, security validators, and VaultIO", () => {
 				extraCount: 1,
 			}),
 		).toBe("↓ VeryLongTextbookFileN… · 20.33 MB (2/3) +1");
+	});
+
+	it("handles format edge cases: surrogate-safe truncateLabel, GB formatBytes, decimal formatQuotaBytes, basenameOf, and query/hash URL rejection", () => {
+		expect(truncateLabel("🚀🔥✨🎉", 3)).toBe("🚀🔥…");
+		expect(truncateLabel("hello", 0)).toBe("");
+		expect(truncateLabel("hello", 1)).toBe("…");
+		expect(basenameOf("a\\b\\c.md")).toBe("c.md");
+		expect(basenameOf("folder/sub/")).toBe("sub");
+
+		expect(formatBytes(-5)).toBe("0 B");
+		expect(formatBytes(2 * 1024 * 1024 * 1024)).toBe("2.00 GB");
+		expect(formatQuotaBytes(1500)).toBe("1.5 KB");
+		expect(formatQuotaBytes(-1)).toBe("0 B");
+
+		expect(validateServerUrl("https://sync.example.com/?token=1").ok).toBe(false);
+		expect(validateServerUrl("https://sync.example.com/#section").ok).toBe(false);
+	});
+
+	it("tracks in-flight writes without TTL expiry, clears marks on error, returns post-write stat, and avoids concurrent rmdir races", async () => {
+		const { adapter, files } = createInMemoryAdapter();
+		const tracker = new InternalWriteTracker();
+		const sample = new Uint8Array([1, 2, 3, 4]).buffer;
+
+		// Failed remove must NOT leave a deleted suppression mark behind
+		const failingAdapter: VaultAdapterLike = {
+			...adapter,
+			exists: async (p) => p === "Notes/locked.md" || adapter.exists(p),
+			remove: async () => {
+				throw new Error("EBUSY");
+			},
+		};
+		const failingVaultIO = createObsidianVaultIO(
+			{ adapter: failingAdapter, configDir: ".obsidian", getFiles: () => [] },
+			tracker,
+		);
+		await expect(failingVaultIO.remove("Notes/locked.md")).rejects.toThrow("EBUSY");
+		expect(tracker.isInternalFile({ path: "Notes/locked.md" }, "delete")).toBe(false);
+
+		// In-flight write remains suppressed indefinitely until finish(true)
+		tracker.begin("Notes/slow.md", { size: 4 });
+		expect(tracker.isInternalFile({ path: "Notes/slow.md", stat: { size: 4, mtime: 100 } }, "write")).toBe(true);
+		// Case-variant lookup requires matching stat
+		expect(tracker.isInternalFile({ path: "Notes/SLOW.md", stat: { size: 4, mtime: 100 } }, "write")).toBe(true);
+		expect(tracker.isInternalFile({ path: "Notes/SLOW.md", stat: { size: 99, mtime: 100 } }, "write")).toBe(false);
+		tracker.finish("Notes/slow.md", false);
+		expect(tracker.isInternalPath("Notes/slow.md")).toBe(false);
+
+		// writeBinary returns post-write stat directly
+		const vaultIO = createObsidianVaultIO(
+			{ adapter, configDir: ".obsidian", getFiles: () => [] },
+			tracker,
+		);
+		const writtenStat = await vaultIO.writeBinary("Notes/fast.md", sample);
+		expect(writtenStat).toEqual({ size: 4, mtime: 1234 });
+		expect(files.has("Notes/fast.md")).toBe(true);
+
+		// Case-insensitivity probe detects case-insensitive adapter via .obsidian/.OBSIDIAN
+		const ciAdapter: VaultAdapterLike = {
+			...adapter,
+			exists: async (p) => p.toLowerCase() === ".obsidian",
+			list: async () => ({ files: [], folders: [".obsidian"] }),
+		};
+		const ciVaultIO = createObsidianVaultIO(
+			{ adapter: ciAdapter, configDir: ".obsidian", getFiles: () => [] },
+			new InternalWriteTracker(),
+		);
+		expect(await ciVaultIO.isCaseInsensitive!()).toBe(true);
 	});
 });

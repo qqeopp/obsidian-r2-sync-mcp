@@ -5,6 +5,7 @@ import { handleOAuthAuthorize, SUPPORTED_MCP_SCOPES } from "./auth/oauth.ts";
 import { consumeRateLimitSlot } from "./auth/rate-limit.ts";
 import { createVaultMcpHandler, type McpAuthProps } from "./mcp/server.ts";
 import { createSyncRouter } from "./sync/routes.ts";
+import { VaultService } from "./vault/service.ts";
 
 export { SyncHub } from "./sync/hub.ts";
 
@@ -14,6 +15,7 @@ const MAX_PROVIDER_CACHE_SIZE = 32;
 const OAUTH_REGISTER_MAX_REQUESTS = 20;
 const OAUTH_REGISTER_WINDOW_SECONDS = 600;
 const REFRESH_TOKEN_IDLE_TTL_SECONDS = 30 * 24 * 60 * 60;
+const HSTS_HEADER_VALUE = "max-age=31536000; includeSubDomains";
 
 function isLoopbackHost(hostname: string): boolean {
 	return (
@@ -24,25 +26,33 @@ function isLoopbackHost(hostname: string): boolean {
 	);
 }
 
-const app = new Hono<{ Bindings: EnvWithOAuth }>();
+function withBaselineSecurityHeaders(res: Response, includeHsts: boolean): Response {
+	const upgraded = res as Response & { webSocket?: WebSocket };
+	if (!res || res.status === 101 || upgraded.webSocket) {
+		return res;
+	}
+	const needNoSniff = !res.headers.has("X-Content-Type-Options");
+	const needReferrer = !res.headers.has("Referrer-Policy");
+	const needFrame = !res.headers.has("X-Frame-Options");
+	const needCache = !res.headers.has("Cache-Control");
+	const needHsts = includeHsts && !res.headers.has("Strict-Transport-Security");
+	if (!needNoSniff && !needReferrer && !needFrame && !needCache && !needHsts) {
+		return res;
+	}
+	const headers = new Headers(res.headers);
+	if (needNoSniff) headers.set("X-Content-Type-Options", "nosniff");
+	if (needReferrer) headers.set("Referrer-Policy", "no-referrer");
+	if (needFrame) headers.set("X-Frame-Options", "DENY");
+	if (needCache) headers.set("Cache-Control", "no-store");
+	if (needHsts) headers.set("Strict-Transport-Security", HSTS_HEADER_VALUE);
+	return new Response(res.body, {
+		status: res.status,
+		statusText: res.statusText,
+		headers,
+	});
+}
 
-app.use("*", async (c, next) => {
-	await next();
-	const res = c.res as Response & { webSocket?: WebSocket };
-	if (!res || res.status === 101 || res.webSocket) return;
-	if (!res.headers.has("X-Content-Type-Options")) {
-		res.headers.set("X-Content-Type-Options", "nosniff");
-	}
-	if (!res.headers.has("Referrer-Policy")) {
-		res.headers.set("Referrer-Policy", "no-referrer");
-	}
-	if (!res.headers.has("X-Frame-Options")) {
-		res.headers.set("X-Frame-Options", "DENY");
-	}
-	if (!res.headers.has("Cache-Control")) {
-		res.headers.set("Cache-Control", "no-store");
-	}
-});
+const app = new Hono<{ Bindings: EnvWithOAuth }>();
 
 app.get("/", (c) => {
 	const origin = new URL(c.req.url).origin;
@@ -123,7 +133,8 @@ function getOAuthProvider(resourceUrl: string): OAuthProvider<EnvWithOAuth> {
 export default {
 	async fetch(request: Request, env: EnvWithOAuth, ctx: ExecutionContext): Promise<Response> {
 		const url = new URL(request.url);
-		if (url.protocol === "http:" && !isLoopbackHost(url.hostname)) {
+		const isLoopback = isLoopbackHost(url.hostname);
+		if (url.protocol === "http:" && !isLoopback) {
 			const httpsUrl = `https://${url.host}${url.pathname}${url.search}`;
 			return new Response(null, {
 				status: 308,
@@ -137,6 +148,8 @@ export default {
 			});
 		}
 
+		const includeHsts = url.protocol === "https:" && !isLoopback;
+
 		if (url.pathname.replace(/\/+$/, "") === "/oauth/register" && request.method === "POST") {
 			const clientIp = getClientIp(request);
 			const limitRes = await consumeRateLimitSlot(
@@ -147,29 +160,56 @@ export default {
 				OAUTH_REGISTER_WINDOW_SECONDS,
 			);
 			if (limitRes.blocked) {
-				return new Response(
-					JSON.stringify({
-						error: "too_many_requests",
-						error_description: "Too many client registration requests. Try again later.",
-					}),
-					{
-						status: 429,
-						headers: {
-							"Content-Type": "application/json",
-							"Retry-After": String(limitRes.retryAfterSeconds),
-							"Cache-Control": "no-store",
+				return withBaselineSecurityHeaders(
+					new Response(
+						JSON.stringify({
+							error: "too_many_requests",
+							error_description: "Too many client registration requests. Try again later.",
+						}),
+						{
+							status: 429,
+							headers: {
+								"Content-Type": "application/json",
+								"Retry-After": String(limitRes.retryAfterSeconds),
+								"Cache-Control": "no-store",
+							},
 						},
-					},
+					),
+					includeHsts,
 				);
 			}
 		}
 
 		const configuredResource = env.MCP_RESOURCE_URL?.trim();
-		const fallbackOrigin =
-			url.protocol === "http:" && !isLoopbackHost(url.hostname)
-				? `https://${url.host}`
-				: url.origin;
-		const resourceUrl = configuredResource || `${fallbackOrigin}/mcp`;
-		return getOAuthProvider(resourceUrl).fetch(request, env, ctx);
+		const resourceUrl = configuredResource || `${url.origin}/mcp`;
+		const response = await getOAuthProvider(resourceUrl).fetch(request, env, ctx);
+		return withBaselineSecurityHeaders(response, includeHsts);
+	},
+
+	async scheduled(
+		_controller: ScheduledController,
+		env: EnvWithOAuth,
+		_ctx: ExecutionContext,
+	): Promise<void> {
+		const vault = new VaultService(env);
+		const configuredResource = env.MCP_RESOURCE_URL?.trim();
+		const tasks: Promise<unknown>[] = [
+			vault.cleanupStaleMultipartUploads().catch((err) => {
+				console.warn("Scheduled stale multipart GC failed:", err);
+			}),
+			vault.pruneExpiredDeletedRevisions().catch((err) => {
+				console.warn("Scheduled deleted-file revision prune failed:", err);
+			}),
+		];
+		if (env.OAUTH_KV) {
+			tasks.push(
+				getOAuthProvider(configuredResource || "https://localhost/mcp")
+					.purgeExpiredData(env)
+					.catch((err) => {
+						console.warn("Scheduled OAuth KV purge failed:", err);
+					}),
+			);
+		}
+		await Promise.allSettled(tasks);
 	},
 } satisfies ExportedHandler<EnvWithOAuth>;

@@ -57,8 +57,11 @@ export class QuotaExceededError extends Error {
 	}
 }
 
+const textEncoder = new TextEncoder();
 const PROTECTED_DIR_NAMES = new Set([".obsidian", ".trash", "_versions"]);
 const PROTECTED_SHORT_ALIAS_REGEX = /^(?:obsidi|trash|_versi)~\d+$/i;
+const MAX_CONTENT_TYPE_LENGTH = 256;
+const MEDIA_TYPE_REGEX = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i;
 
 export function hasControlChar(value: string): boolean {
 	for (let i = 0; i < value.length; i++) {
@@ -91,7 +94,16 @@ export function sanitizeDeviceId(raw: string | undefined | null): string {
 		cleaned += code <= 0x7e ? ch : encodeURIComponent(ch);
 	}
 	const trimmed = cleaned.trim();
-	return (trimmed || "obsidian-client").slice(0, 128);
+	if (!trimmed) return "obsidian-client";
+	if (trimmed.length <= 128) return trimmed;
+	let sliced = trimmed.slice(0, 128);
+	// Avoid cutting a %XX percent-escape sequence mid-triplet.
+	if (sliced.endsWith("%")) {
+		sliced = sliced.slice(0, -1);
+	} else if (/%[0-9A-Fa-f]$/.test(sliced)) {
+		sliced = sliced.slice(0, -2);
+	}
+	return sliced || "obsidian-client";
 }
 
 export function normalizeVaultPath(rawPath: string): string {
@@ -103,7 +115,7 @@ export function normalizeVaultPath(rawPath: string): string {
 	if (!cleaned) {
 		throw new VaultPathError("Path must not be empty");
 	}
-	if (new TextEncoder().encode(cleaned).byteLength > 512) {
+	if (textEncoder.encode(cleaned).byteLength > 512) {
 		throw new VaultPathError("Path exceeds 512 bytes");
 	}
 	if (hasControlChar(cleaned)) {
@@ -174,9 +186,25 @@ export function isPdfPath(path: string): boolean {
 
 const OFFICE_DOC_EXTENSIONS = [".docx", ".xlsx", ".xlsm", ".xlsb", ".xls", ".odt", ".ods"] as const;
 
+const OFFICE_CONTENT_TYPES = new Set([
+	"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	"application/vnd.ms-excel.sheet.macroenabled.12",
+	"application/vnd.ms-excel.sheet.binary.macroenabled.12",
+	"application/vnd.ms-excel",
+	"application/vnd.oasis.opendocument.text",
+	"application/vnd.oasis.opendocument.spreadsheet",
+]);
+
 export function isOfficeDocPath(path: string): boolean {
 	const lower = path.toLowerCase();
 	return OFFICE_DOC_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+export function isOfficeContentType(contentType?: string | null): boolean {
+	if (!contentType) return false;
+	const baseMime = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+	return OFFICE_CONTENT_TYPES.has(baseMime);
 }
 
 export function isTextNotePath(path: string): boolean {
@@ -199,6 +227,7 @@ export function guessContentType(path: string): string {
 	if (lower.endsWith(".json") || lower.endsWith(".canvas"))
 		return "application/json; charset=utf-8";
 	if (lower.endsWith(".css")) return "text/css; charset=utf-8";
+	if (lower.endsWith(".yaml") || lower.endsWith(".yml")) return "text/yaml; charset=utf-8";
 	if (lower.endsWith(".png")) return "image/png";
 	if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
 	if (lower.endsWith(".gif")) return "image/gif";
@@ -227,20 +256,30 @@ const UNSAFE_SERVE_MIME_TYPES = new Set([
 	"text/ecmascript",
 	"text/xml",
 	"application/xml",
+	"text/xsl",
+	"multipart/x-mixed-replace",
 ]);
+
+function isUnsafeServeMime(baseMime: string): boolean {
+	return UNSAFE_SERVE_MIME_TYPES.has(baseMime) || baseMime.endsWith("+xml");
+}
 
 export function sanitizeContentType(rawContentType: string | undefined, path: string): string {
 	const fallback = guessContentType(path);
 	const candidate =
-		rawContentType && !hasNonAsciiOrControl(rawContentType) ? rawContentType.trim() : "";
+		rawContentType &&
+		rawContentType.length <= MAX_CONTENT_TYPE_LENGTH &&
+		!hasNonAsciiOrControl(rawContentType)
+			? rawContentType.trim()
+			: "";
 	const chosen = candidate || fallback;
 	const baseMime = chosen.split(";")[0]?.trim().toLowerCase() ?? "";
-	if (!baseMime || !baseMime.includes("/") || UNSAFE_SERVE_MIME_TYPES.has(baseMime)) {
+	if (!baseMime || !MEDIA_TYPE_REGEX.test(baseMime) || isUnsafeServeMime(baseMime)) {
 		if (baseMime === "text/html" || baseMime === "application/xhtml+xml") {
 			return "text/plain; charset=utf-8";
 		}
 		const fallbackBase = fallback.split(";")[0]?.trim().toLowerCase() ?? "";
-		if (!UNSAFE_SERVE_MIME_TYPES.has(fallbackBase)) {
+		if (MEDIA_TYPE_REGEX.test(fallbackBase) && !isUnsafeServeMime(fallbackBase)) {
 			return fallback;
 		}
 		return "application/octet-stream";

@@ -1,3 +1,19 @@
+.cloud-sync-sr-only {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	padding: 0;
+	margin: -1px;
+	overflow: hidden;
+	clip: rect(0, 0, 0, 0);
+	white-space: nowrap;
+	border: 0;
+}
+
+.cloud-sync-hidden {
+	display: none !important;
+}
+
 .cloud-sync-status {
 	display: inline-flex;
 	align-items: center;
@@ -31,6 +47,15 @@
 	}
 }
 
+@keyframes cloud-sync-indeterminate {
+	0% {
+		transform: translateX(-100%);
+	}
+	100% {
+		transform: translateX(350%);
+	}
+}
+
 .cloud-sync-status-card {
 	background: var(--background-secondary);
 	border: 1px solid var(--background-modifier-border);
@@ -41,8 +66,10 @@
 
 .cloud-sync-card-header {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	justify-content: space-between;
+	gap: 8px;
 	margin-bottom: 8px;
 }
 
@@ -61,7 +88,7 @@
 }
 
 .cloud-sync-badge.is-success {
-	color: var(--color-green, #22c55e);
+	color: var(--text-success, var(--color-green, #22c55e));
 }
 
 .cloud-sync-badge.is-partial_error,
@@ -70,7 +97,7 @@
 }
 
 .cloud-sync-badge.is-paused {
-	color: var(--color-orange, #f59e0b);
+	color: var(--text-warning, var(--color-orange, #f59e0b));
 }
 
 .cloud-sync-progress-track {
@@ -88,16 +115,23 @@
 	transition: width 0.15s ease;
 }
 
+.cloud-sync-progress-bar.is-indeterminate {
+	width: 30% !important;
+	animation: cloud-sync-indeterminate 1.4s ease-in-out infinite;
+}
+
 .cloud-sync-progress-text {
 	font-size: 12px;
 	color: var(--text-muted);
 	margin-bottom: 8px;
-	word-break: break-all;
+	word-break: break-word;
+	user-select: text;
 }
 
 .cloud-sync-meta-grid {
 	display: flex;
 	flex-wrap: wrap;
+	align-items: center;
 	gap: 6px 16px;
 	font-size: 12px;
 	color: var(--text-muted);
@@ -117,6 +151,15 @@
 	color: var(--text-error);
 	font-size: 12px;
 	word-break: break-word;
+	user-select: text;
+}
+
+.cloud-sync-error-box ul,
+.cloud-sync-error-list {
+	margin: 6px 0 0;
+	padding-left: 18px;
+	max-height: 150px;
+	overflow-y: auto;
 }
 
 .cloud-sync-url-error {
@@ -129,32 +172,19 @@
 	display: none;
 }
 
-.cloud-sync-token-hint {
-	margin-top: 4px;
-	font-size: 12px;
-	color: var(--text-muted);
-}
-
-.cloud-sync-token-hint.is-warn {
-	color: var(--color-orange, #f59e0b);
-}
-
-.cloud-sync-token-hint.is-medium {
-	color: var(--text-accent, var(--interactive-accent));
-}
-
-.cloud-sync-token-hint.is-good {
-	color: var(--color-green, #22c55e);
-}
-
 .cloud-sync-confirm-guard {
 	display: flex;
-	align-items: center;
+	align-items: flex-start;
 	gap: 8px;
 	margin-top: 12px;
 	font-size: 13px;
 	color: var(--text-normal);
 	cursor: pointer;
+}
+
+.cloud-sync-confirm-guard input[type="checkbox"] {
+	flex-shrink: 0;
+	margin-top: 2px;
 }
 
 .cloud-sync-log-box {
@@ -168,6 +198,7 @@
 	font-family: var(--font-monospace);
 	font-size: 11px;
 	line-height: 1.5;
+	user-select: text;
 }
 
 .cloud-sync-log-box.is-compact {
@@ -179,7 +210,7 @@
 }
 
 .cloud-sync-log-row.is-warn {
-	color: var(--color-orange, #f59e0b);
+	color: var(--text-warning, var(--color-orange, #f59e0b));
 }
 
 .cloud-sync-log-empty {
@@ -207,6 +238,10 @@
 	padding-top: 0;
 }
 
+.cloud-sync-settings-actions .setting-item-info {
+	display: none;
+}
+
 .cloud-sync-settings-actions .setting-item-control {
 	flex-wrap: wrap;
 	justify-content: flex-start;
@@ -225,7 +260,7 @@
 
 .cloud-sync-rt-pill.is-connected {
 	background: rgba(var(--color-green-rgb, 34, 197, 94), 0.14);
-	color: var(--color-green, #22c55e);
+	color: var(--text-success, var(--color-green, #22c55e));
 }
 
 .cloud-sync-rt-pill.is-connecting {
@@ -258,6 +293,11 @@
 	background: var(--background-secondary);
 }
 
+.cloud-sync-rev-item.is-selected {
+	border-color: var(--interactive-accent);
+	background: var(--background-primary-alt);
+}
+
 .cloud-sync-rev-info {
 	display: flex;
 	flex-direction: column;
@@ -275,10 +315,45 @@
 	color: var(--text-muted);
 }
 
+.cloud-sync-rev-confirm-hint {
+	font-size: 12px;
+	color: var(--text-warning, var(--color-orange, #f59e0b));
+	margin-top: 2px;
+}
+
 .cloud-sync-rev-actions {
 	display: flex;
 	gap: 6px;
 	flex-shrink: 0;
+	flex-wrap: wrap;
+}
+
+.cloud-sync-rev-preview-wrap {
+	margin-top: 12px;
+}
+
+.cloud-sync-rev-preview-header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	margin-bottom: 6px;
+}
+
+.cloud-sync-rev-preview-title {
+	font-size: 13px;
+	font-weight: 600;
+}
+
+.cloud-sync-rev-mode-tabs {
+	display: flex;
+	gap: 6px;
+}
+
+.cloud-sync-rev-mode-tabs button.is-active {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
 }
 
 .cloud-sync-rev-preview {
@@ -293,6 +368,54 @@
 	white-space: pre-wrap;
 	word-break: break-word;
 	user-select: text;
+	margin: 0;
+}
+
+.cloud-sync-rev-diff {
+	max-height: 240px;
+	overflow: auto;
+	padding: 6px 0;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	background: var(--background-primary-alt);
+	font-family: var(--font-monospace);
+	font-size: 12px;
+	line-height: 1.45;
+	user-select: text;
+}
+
+.cloud-sync-diff-line {
+	padding: 1px 10px;
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+
+.cloud-sync-diff-line.is-add {
+	background: rgba(var(--color-green-rgb, 34, 197, 94), 0.14);
+	color: var(--text-success, var(--color-green, #22c55e));
+}
+
+.cloud-sync-diff-line.is-remove {
+	background: rgba(var(--color-red-rgb, 239, 68, 68), 0.14);
+	color: var(--text-error);
+}
+
+.cloud-sync-diff-line.is-info {
+	color: var(--text-muted);
+	font-style: italic;
+	padding-top: 4px;
+	padding-bottom: 4px;
+}
+
+.cloud-sync-rev-truncate-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin-top: 6px;
+	font-size: 12px;
+	color: var(--text-muted);
 }
 
 .cloud-sync-quota-box {
@@ -323,11 +446,11 @@
 }
 
 .cloud-sync-quota-bar.is-warning {
-	background: var(--color-orange, #f59e0b);
+	background: var(--text-warning, var(--color-orange, #f59e0b));
 }
 
 .cloud-sync-quota-bar.is-danger {
-	background: var(--color-red, #ef4444);
+	background: var(--text-error, var(--color-red, #ef4444));
 }
 
 .cloud-sync-transfer-pill {
@@ -418,7 +541,49 @@
 .is-mobile .cloud-sync-transfer-pill {
 	right: 12px;
 	bottom: calc(var(--safe-area-inset-bottom, 0px) + 56px);
-	max-width: min(260px, calc(100vw - 24px));
+	max-width: min(280px, calc(100vw - 24px));
+}
+
+.is-mobile .cloud-sync-transfer-pill-btn {
+	min-height: 36px;
+	padding: 8px 12px;
+	font-size: 12.5px;
+}
+
+.is-mobile .cloud-sync-confirm-guard {
+	min-height: 44px;
+	padding: 6px 0;
+}
+
+.is-mobile .cloud-sync-rev-item {
+	flex-direction: column;
+	align-items: stretch;
+	gap: 8px;
+}
+
+.is-mobile .cloud-sync-rev-actions {
+	justify-content: flex-end;
+	gap: 8px;
+}
+
+.is-mobile .cloud-sync-rev-actions button,
+.is-mobile .cloud-sync-rev-mode-tabs button,
+.is-mobile .cloud-sync-settings-actions button {
+	min-height: 36px;
+	padding: 6px 12px;
+}
+
+@media (max-width: 520px) {
+	.cloud-sync-rev-item {
+		flex-direction: column;
+		align-items: stretch;
+		gap: 8px;
+	}
+
+	.cloud-sync-rev-actions {
+		justify-content: flex-end;
+		gap: 8px;
+	}
 }
 
 .cloud-sync-update-box .setting-item {
@@ -443,4 +608,21 @@
 	word-break: break-word;
 	max-height: 140px;
 	overflow-y: auto;
+	user-select: text;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.cloud-sync-status-icon.is-spinning svg,
+	.cloud-sync-spinning svg,
+	.cloud-sync-transfer-pill-icon.is-spinning svg,
+	.cloud-sync-progress-bar.is-indeterminate {
+		animation: none;
+	}
+
+	.cloud-sync-progress-bar,
+	.cloud-sync-quota-bar,
+	.cloud-sync-transfer-pill,
+	.cloud-sync-transfer-pill-btn {
+		transition: none;
+	}
 }

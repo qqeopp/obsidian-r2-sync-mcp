@@ -17,6 +17,22 @@ export interface PdfRangeReader {
 
 export type RangeBudgetReason = "chunks" | "bytes";
 
+export interface PdfPageSearchMatch {
+	page: number;
+	matches: number;
+	snippet: string;
+}
+
+export interface PdfSearchWindowResult {
+	totalPages: number;
+	searchedStartPage: number;
+	searchedEndPage: number;
+	nextSearchPage: number | null;
+	truncated: boolean;
+	outOfRange: boolean;
+	matches: PdfPageSearchMatch[];
+}
+
 export interface ExtractedPdfRangeResult {
 	totalPages: number;
 	metadata: string;
@@ -26,6 +42,7 @@ export interface ExtractedPdfRangeResult {
 	rangeBytes: number;
 	rangeBudgetReached: boolean;
 	rangeBudgetReason?: RangeBudgetReason;
+	outOfRange?: boolean;
 }
 
 export interface ExtractedPdfSearchResult {
@@ -34,11 +51,26 @@ export interface ExtractedPdfSearchResult {
 	searchedEndPage: number;
 	nextSearchPage: number | null;
 	extractedCharsInWindow: number;
-	matches: Array<{ page: number; matches: number; snippet: string }>;
+	matches: PdfPageSearchMatch[];
 	rangeRequests: number;
 	rangeBytes: number;
 	rangeBudgetReached: boolean;
 	rangeBudgetReason?: RangeBudgetReason;
+	truncated?: boolean;
+	outOfRange?: boolean;
+}
+
+export interface SlicedPdfPagesResult {
+	totalPages: number;
+	startPage: number;
+	endPage: number;
+	includedEndPage: number;
+	truncated: boolean;
+	nextPage: number | null;
+	nextCharOffset?: number;
+	outOfRange?: boolean;
+	metadata: string;
+	content: string;
 }
 
 const VIRTUAL_PAGE_CHARS = 12_000;
@@ -48,16 +80,56 @@ const MAX_RANGE_REQUESTS_PER_CALL = 32;
 const MAX_RANGE_BYTES_PER_CALL = 8 * 1024 * 1024;
 const MAX_STREAMED_PAGES_PER_CALL = 40;
 const MAX_STREAMED_SEARCH_PAGES = 40;
-const MAX_PDFJS_IMAGE_PIXELS = 16 * 1024 * 1024;
+const MAX_PDFJS_IMAGE_PIXELS = 4 * 1024 * 1024;
+const PDF_CLEANUP_INTERVAL_PAGES = 20;
+const MAX_ABORT_UNBLOCK_REQUESTS = 4;
+const PRELOAD_SETTLE_WAIT_MS = 250;
 
-function isCjkCodePoint(code: number): boolean {
+const PDF_PAGE_MARKER_LINE_PREFIX = "<!-- obsidian-pdf-page:";
+const PDF_PAGE_MARKER_REGEX =
+	/^<!-- obsidian-pdf-page:(\d+) -->(?:\n###[ \t]+Page[ \t]+\1)?[ \t]*$/gm;
+const LEGACY_PAGE_HEADING_REGEX = /^###\s+Page\s+(\d+)\s*$/gim;
+
+function isDisallowedControlCode(code: number): boolean {
 	return (
-		(code >= 0x4e00 && code <= 0x9fff) ||
-		(code >= 0x3400 && code <= 0x4dbf) ||
-		(code >= 0x3000 && code <= 0x303f) ||
-		(code >= 0xf900 && code <= 0xfaff) ||
-		(code >= 0xff00 && code <= 0xffef) ||
-		(code >= 0x20000 && code <= 0x323af)
+		code <= 0x08 ||
+		code === 0x0b ||
+		code === 0x0c ||
+		(code >= 0x0e && code <= 0x1f) ||
+		code === 0x7f
+	);
+}
+
+/**
+ * Han ideographs + Japanese Kana + CJK punctuation that typically do not require
+ * inter-character spaces when adjacent.
+ */
+function isNoSpaceCjkCodePoint(code: number): boolean {
+	return (
+		(code >= 0x4e00 && code <= 0x9fff) || // CJK Unified Ideographs
+		(code >= 0x3400 && code <= 0x4dbf) || // CJK Extension A
+		(code >= 0x2e80 && code <= 0x2fdf) || // CJK Radicals / Kangxi
+		(code >= 0x3000 && code <= 0x303f) || // CJK Symbols & Punctuation
+		(code >= 0x3040 && code <= 0x309f) || // Japanese Hiragana
+		(code >= 0x30a0 && code <= 0x30ff) || // Japanese Katakana
+		(code >= 0x31f0 && code <= 0x31ff) || // Katakana Phonetic Extensions
+		(code >= 0xf900 && code <= 0xfaff) || // CJK Compatibility Ideographs
+		(code >= 0xff00 && code <= 0xffef) || // Halfwidth & Fullwidth Forms
+		(code >= 0x20000 && code <= 0x323af) // CJK Extensions B-H
+	);
+}
+
+/**
+ * Full-width scripts whose glyphs occupy ~1em square width (including Korean Hangul,
+ * while excluding halfwidth Katakana 0xFF61..0xFF9F).
+ */
+function isFullWidthCodePoint(code: number): boolean {
+	if (code >= 0xff61 && code <= 0xff9f) return false;
+	return (
+		isNoSpaceCjkCodePoint(code) ||
+		(code >= 0xac00 && code <= 0xd7af) || // Korean Hangul Syllables
+		(code >= 0x1100 && code <= 0x11ff) || // Hangul Jamo
+		(code >= 0x3130 && code <= 0x318f) // Hangul Compatibility Jamo
 	);
 }
 
@@ -78,24 +150,23 @@ function lastCodePoint(str: string): number {
 	return lastUnit;
 }
 
-function isCjkChar(ch: string): boolean {
-	if (!ch) return false;
-	return isCjkCodePoint(firstCodePoint(ch));
+function isLowSurrogate(codeUnit: number): boolean {
+	return codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
+}
+
+function isHighSurrogate(codeUnit: number): boolean {
+	return codeUnit >= 0xd800 && codeUnit <= 0xdbff;
 }
 
 function estimateTextWidth(str: string, h: number): number {
 	let width = 0;
 	for (const ch of str) {
-		width += isCjkChar(ch) ? h : h * 0.5;
+		width += isFullWidthCodePoint(firstCodePoint(ch)) ? h : h * 0.5;
 	}
 	return width;
 }
 
 function isFullWidthClosingPunct(ch: string): boolean {
-	return ch === "）" || ch === "】" || ch === "》" || ch === "」" || ch === "』" || ch === "〕";
-}
-
-function isNoSpaceBeforePunct(ch: string): boolean {
 	return (
 		ch === "）" ||
 		ch === "】" ||
@@ -103,18 +174,46 @@ function isNoSpaceBeforePunct(ch: string): boolean {
 		ch === "」" ||
 		ch === "』" ||
 		ch === "〕" ||
+		ch === "〉" ||
+		ch === "｝" ||
+		ch === "］" ||
+		ch === "”" ||
+		ch === "’"
+	);
+}
+
+function isNoSpaceBeforePunct(ch: string): boolean {
+	return (
+		isFullWidthClosingPunct(ch) ||
 		ch === "，" ||
 		ch === "。" ||
 		ch === "；" ||
 		ch === "：" ||
 		ch === "、" ||
 		ch === "！" ||
-		ch === "？"
+		ch === "？" ||
+		ch === "…" ||
+		ch === "—" ||
+		ch === "·"
 	);
 }
 
 function isNoSpaceAfterPunct(ch: string): boolean {
-	return ch === "（" || ch === "【" || ch === "《" || ch === "「" || ch === "『" || ch === "〔";
+	return (
+		ch === "（" ||
+		ch === "【" ||
+		ch === "《" ||
+		ch === "「" ||
+		ch === "『" ||
+		ch === "〔" ||
+		ch === "〈" ||
+		ch === "｛" ||
+		ch === "［" ||
+		ch === "“" ||
+		ch === "‘" ||
+		ch === "—" ||
+		ch === "·"
+	);
 }
 
 function joinWrappedCellText(prev: string, next: string): string {
@@ -122,13 +221,13 @@ function joinWrappedCellText(prev: string, next: string): string {
 	const b = next.trimStart();
 	if (!a) return b;
 	if (!b) return a;
-	if (a.endsWith("-") && /^[a-z]/.test(b)) {
+	if ((a.endsWith("-") || a.endsWith("\u00ad")) && /^[a-z]/.test(b)) {
 		return a.slice(0, -1) + b;
 	}
 	const lastChar = a.slice(-1);
 	const firstChar = b.slice(0, 1);
 	if (
-		(isCjkCodePoint(lastCodePoint(a)) && isCjkCodePoint(firstCodePoint(b))) ||
+		(isNoSpaceCjkCodePoint(lastCodePoint(a)) && isNoSpaceCjkCodePoint(firstCodePoint(b))) ||
 		isNoSpaceAfterPunct(lastChar) ||
 		isNoSpaceBeforePunct(firstChar)
 	) {
@@ -172,15 +271,53 @@ interface LayoutCell {
 	explicitColBreak: boolean;
 }
 
+function normalizeRotationAngle(rotate?: number): 0 | 90 | 180 | 270 {
+	if (typeof rotate !== "number" || !Number.isFinite(rotate)) return 0;
+	const mod = (((Math.round(rotate / 90) * 90) % 360) + 360) % 360;
+	if (mod === 90 || mod === 180 || mod === 270) return mod;
+	return 0;
+}
+
+function rotatePoint(x: number, y: number, angle: 0 | 90 | 180 | 270): { x: number; y: number } {
+	switch (angle) {
+		case 90:
+			// Clockwise 90° page: original left (+x) becomes top-to-bottom (-visY), bottom-to-top (+y) becomes left-to-right (+visX)
+			return { x: y, y: -x };
+		case 180:
+			return { x: -x, y: -y };
+		case 270:
+			// Counter-clockwise 90° page: original right (-x) becomes top-to-bottom (+visY), top-to-bottom (-y) becomes left-to-right (-visX)
+			return { x: -y, y: x };
+		default:
+			return { x, y };
+	}
+}
+
 /**
  * Reconstructs readable lines and PPT/PDF tables from PDF.js text items using 2D coordinates.
  * Works cleanly even when cells are wrapped in per-cell clipping paths (`re W* n`) and `/Span MCID`,
- * preserves explicit PDF.js space runs, detects page-level column anchors, and merges vertically
- * centered multi-line table cells back into single logical rows.
+ * preserves explicit PDF.js space runs, detects page-level column anchors, handles rotated pages/text,
+ * and merges vertically centered multi-line table cells back into single logical rows.
  */
-export function layoutPdfTextItems(items: ReadonlyArray<unknown>): string {
-	const positioned: PositionedTextItem[] = [];
-	const spaceSpans: SpaceSpan[] = [];
+export function layoutPdfTextItems(
+	items: ReadonlyArray<unknown>,
+	options?: { pageRotate?: number },
+): string {
+	interface RawPositioned {
+		str: string;
+		rawX: number;
+		rawY: number;
+		w: number;
+		h: number;
+		tx0: number;
+		tx1: number;
+		isSpace: boolean;
+	}
+
+	const rawItems: RawPositioned[] = [];
+	let verticalPosCount = 0;
+	let verticalNegCount = 0;
+	let horizontalCount = 0;
 
 	for (const raw of items) {
 		if (!raw || typeof raw !== "object" || !("str" in raw)) continue;
@@ -192,23 +329,63 @@ export function layoutPdfTextItems(items: ReadonlyArray<unknown>): string {
 		};
 		if (typeof item.str !== "string" || item.str.length === 0) continue;
 		const tx = Array.isArray(item.transform) ? item.transform : [1, 0, 0, 1, 0, 0];
-		const x = typeof tx[4] === "number" && Number.isFinite(tx[4]) ? tx[4] : 0;
-		const y = typeof tx[5] === "number" && Number.isFinite(tx[5]) ? tx[5] : 0;
+		const tx0 = typeof tx[0] === "number" && Number.isFinite(tx[0]) ? tx[0] : 0;
+		const tx1 = typeof tx[1] === "number" && Number.isFinite(tx[1]) ? tx[1] : 0;
+		const tx2 = typeof tx[2] === "number" && Number.isFinite(tx[2]) ? tx[2] : 0;
+		const tx3 = typeof tx[3] === "number" && Number.isFinite(tx[3]) ? tx[3] : 0;
+		const rawX = typeof tx[4] === "number" && Number.isFinite(tx[4]) ? tx[4] : 0;
+		const rawY = typeof tx[5] === "number" && Number.isFinite(tx[5]) ? tx[5] : 0;
 		const w = typeof item.width === "number" && Number.isFinite(item.width) ? item.width : 0;
+
 		if (!item.str.trim()) {
 			if (w > 0) {
-				spaceSpans.push({ x, endX: x + w, y });
+				rawItems.push({ str: item.str, rawX, rawY, w, h: 0, tx0, tx1, isSpace: true });
 			}
 			continue;
 		}
+
 		const hCandidate = Math.max(
-			typeof item.height === "number" ? Math.abs(item.height) : 0,
-			typeof tx[3] === "number" ? Math.abs(tx[3]) : 0,
-			typeof tx[0] === "number" ? Math.abs(tx[0]) : 0,
+			typeof item.height === "number" && Number.isFinite(item.height) ? Math.abs(item.height) : 0,
+			Math.hypot(tx0, tx1),
+			Math.hypot(tx2, tx3),
 		);
 		const h = hCandidate > 0 ? hCandidate : 10;
 		const effectiveW = w > 0 ? w : estimateTextWidth(item.str, h);
-		positioned.push({ str: item.str, x, endX: x + effectiveW, y, w: effectiveW, h });
+		if (Math.abs(tx1) > Math.abs(tx0) * 2) {
+			if (tx1 > 0) verticalPosCount++;
+			else verticalNegCount++;
+		} else {
+			horizontalCount++;
+		}
+		rawItems.push({ str: item.str, rawX, rawY, w: effectiveW, h, tx0, tx1, isSpace: false });
+	}
+
+	let effectiveRotation = normalizeRotationAngle(options?.pageRotate);
+	const totalNonSpace = horizontalCount + verticalPosCount + verticalNegCount;
+	if (effectiveRotation === 0 && totalNonSpace > 0) {
+		if (verticalPosCount / totalNonSpace >= 0.8) {
+			effectiveRotation = 90;
+		} else if (verticalNegCount / totalNonSpace >= 0.8) {
+			effectiveRotation = 270;
+		}
+	}
+
+	const positioned: PositionedTextItem[] = [];
+	const spaceSpans: SpaceSpan[] = [];
+	for (const r of rawItems) {
+		const pt = rotatePoint(r.rawX, r.rawY, effectiveRotation);
+		if (r.isSpace) {
+			spaceSpans.push({ x: pt.x, endX: pt.x + r.w, y: pt.y });
+		} else {
+			positioned.push({
+				str: r.str,
+				x: pt.x,
+				endX: pt.x + r.w,
+				y: pt.y,
+				w: r.w,
+				h: r.h,
+			});
+		}
 	}
 	if (positioned.length === 0) return "";
 
@@ -237,26 +414,46 @@ export function layoutPdfTextItems(items: ReadonlyArray<unknown>): string {
 		}
 	}
 
-	// Attach explicit space spans to the closest visual line within Y tolerance
-	for (const sp of spaceSpans) {
-		let bestLine: (typeof lines)[number] | null = null;
-		let bestDist = Number.POSITIVE_INFINITY;
-		for (const line of lines) {
-			const tol = Math.max(3, line.avgH * 0.45);
-			const dist = Math.abs(line.y - sp.y);
-			if (dist <= tol && dist < bestDist) {
-				bestDist = dist;
-				bestLine = line;
+	lines.sort((a, b) => b.y - a.y);
+
+	// Attach explicit space spans to the closest visual line via binary search on descending line.y
+	if (spaceSpans.length > 0 && lines.length > 0) {
+		for (const sp of spaceSpans) {
+			let lo = 0;
+			let hi = lines.length - 1;
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (lines[mid].y > sp.y) {
+					lo = mid + 1;
+				} else {
+					hi = mid;
+				}
 			}
-		}
-		if (bestLine) {
-			bestLine.spaces.push(sp);
+			let bestLine: (typeof lines)[number] | null = null;
+			let bestDist = Number.POSITIVE_INFINITY;
+			// Inspect a small window around the insertion index (covering varying line heights)
+			const scanStart = Math.max(0, lo - 3);
+			const scanEnd = Math.min(lines.length - 1, lo + 3);
+			for (let idx = scanStart; idx <= scanEnd; idx++) {
+				const line = lines[idx];
+				const tol = Math.max(3, line.avgH * 0.45);
+				const dist = Math.abs(line.y - sp.y);
+				if (dist <= tol && dist < bestDist) {
+					bestDist = dist;
+					bestLine = line;
+				}
+			}
+			if (bestLine) {
+				bestLine.spaces.push(sp);
+			}
 		}
 	}
 
-	lines.sort((a, b) => b.y - a.y);
 	for (const line of lines) {
 		line.items.sort((a, b) => a.x - b.x);
+		if (line.spaces.length > 1) {
+			line.spaces.sort((a, b) => a.x - b.x);
+		}
 	}
 
 	// Step 2: Detect page-level tabular column anchors from repeated non-first item X starts.
@@ -330,8 +527,7 @@ export function layoutPdfTextItems(items: ReadonlyArray<unknown>): string {
 					const gap = cur.x - prev.endX;
 					const minH = Math.min(prev.h, cur.h);
 					// Require either a clear boundary or true wide-cell overflow from far left
-					const isOverflowFromLeft =
-						gap < 0 && prev.x < cur.x - minH * 2 && cur.x - prev.x > minH * 4;
+					const isOverflowFromLeft = gap < 0 && cur.x - prev.x > minH * 4;
 					if (hasClearColumnBoundary(prev, cur) || isOverflowFromLeft) {
 						extraLines++;
 						break;
@@ -356,10 +552,23 @@ export function layoutPdfTextItems(items: ReadonlyArray<unknown>): string {
 		prevEnd: number,
 		curX: number,
 	): boolean => {
-		for (const sp of spaces) {
-			if (sp.x >= prevEnd - 2.5 && sp.endX <= curX + 2.5) {
-				return true;
+		if (spaces.length === 0) return false;
+		const minX = prevEnd - 2.5;
+		const maxEndX = curX + 2.5;
+		let lo = 0;
+		let hi = spaces.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			if (spaces[mid].x < minX) {
+				lo = mid + 1;
+			} else {
+				hi = mid;
 			}
+		}
+		for (let i = lo; i < spaces.length; i++) {
+			const sp = spaces[i];
+			if (sp.x > maxEndX) break;
+			if (sp.endX <= maxEndX) return true;
 		}
 		return false;
 	};
@@ -387,9 +596,9 @@ export function layoutPdfTextItems(items: ReadonlyArray<unknown>): string {
 			const trimmedPrevText = curCell.text.trimEnd();
 			const lastChar = trimmedPrevText.slice(-1);
 			const firstChar = part.trimStart().slice(0, 1);
-			const bothCjk =
-				isCjkCodePoint(lastCodePoint(trimmedPrevText)) &&
-				isCjkCodePoint(firstCodePoint(part.trimStart()));
+			const prevIsCjk = isNoSpaceCjkCodePoint(lastCodePoint(trimmedPrevText));
+			const nextIsCjk = isNoSpaceCjkCodePoint(firstCodePoint(part.trimStart()));
+			const bothCjk = prevIsCjk && nextIsCjk;
 			const colThreshold = Math.max(14, line.avgH * 1.15);
 			const anchorHit = isNearColumnAnchor(it.x);
 			const isColumnBreak =
@@ -397,7 +606,7 @@ export function layoutPdfTextItems(items: ReadonlyArray<unknown>): string {
 				(anchorHit &&
 					(gap >= Math.max(3, minH * 0.25) ||
 						(isFullWidthClosingPunct(lastChar) && gap >= -minH * 0.4) ||
-						(gap < 0 && curCell.minX < it.x - minH * 2 && it.x - curCell.minX > minH * 4)));
+						(gap < 0 && it.x - curCell.minX > minH * 4)));
 
 			if (isColumnBreak) {
 				cells.push(curCell);
@@ -413,7 +622,11 @@ export function layoutPdfTextItems(items: ReadonlyArray<unknown>): string {
 			} else {
 				const explicitSpace = hasExplicitSpaceBetween(line.spaces, curCell.maxX, it.x);
 				const spaceThreshold = bothCjk ? Math.max(4, minH * 0.42) : Math.max(1.5, minH * 0.14);
-				const suppressForPunct = isNoSpaceBeforePunct(firstChar) || isNoSpaceAfterPunct(lastChar);
+				const suppressForPunct =
+					isNoSpaceBeforePunct(firstChar) ||
+					isNoSpaceAfterPunct(lastChar) ||
+					(prevIsCjk && isNoSpaceAfterPunct(firstChar)) ||
+					(nextIsCjk && isNoSpaceBeforePunct(lastChar));
 				const needsSpace =
 					!suppressForPunct &&
 					!curCell.text.endsWith(" ") &&
@@ -532,9 +745,17 @@ export function layoutPdfTextItems(items: ReadonlyArray<unknown>): string {
 			}
 			const lastChar = lineText.slice(-1);
 			const firstChar = clean.slice(0, 1);
+			const comparableFontSize =
+				Math.min(prevCell.prevH, c.prevH) >= Math.max(prevCell.prevH, c.prevH) * 0.75;
+			const staggeredColBreak =
+				row.mergedSubline &&
+				prevCell.origLine !== c.origLine &&
+				comparableFontSize &&
+				gap >= Math.max(6, row.avgH * 0.45);
 			const colBreak =
 				pendingPipe ||
 				(c.explicitColBreak && prevCell.origLine === c.origLine) ||
+				staggeredColBreak ||
 				gap > Math.max(12, row.avgH * 0.9) ||
 				(isNearColumnAnchor(c.minX) &&
 					(gap >= Math.max(3, row.avgH * 0.2) ||
@@ -543,7 +764,11 @@ export function layoutPdfTextItems(items: ReadonlyArray<unknown>): string {
 			if (colBreak) {
 				lineText = lineText ? `${lineText} | ${clean}` : clean;
 			} else {
-				const suppress = isNoSpaceBeforePunct(firstChar) || isNoSpaceAfterPunct(lastChar);
+				const suppress =
+					isNoSpaceBeforePunct(firstChar) ||
+					isNoSpaceAfterPunct(lastChar) ||
+					(isNoSpaceCjkCodePoint(lastCodePoint(lineText)) && isNoSpaceAfterPunct(firstChar)) ||
+					(isNoSpaceCjkCodePoint(firstCodePoint(clean)) && isNoSpaceBeforePunct(lastChar));
 				if (!suppress && gap > Math.max(1.5, row.avgH * 0.14)) {
 					lineText += ` ${clean}`;
 				} else {
@@ -583,6 +808,9 @@ class R2PdfRangeTransport extends PDFDataRangeTransport {
 	budgetReason: RangeBudgetReason | null = null;
 	fatalError: unknown = null;
 	private abortedFlag = false;
+	private docLoadedFlag = false;
+	private unblockCount = 0;
+	private pendingRanges = new Map<number, number>();
 	private onStopCallback: (() => void) | null = null;
 	private readonly reader: PdfRangeReader;
 	private readonly maxRangeRequests: number;
@@ -599,10 +827,33 @@ class R2PdfRangeTransport extends PDFDataRangeTransport {
 		this.maxRangeBytes = maxRangeBytes;
 	}
 
+	markDocLoaded(): void {
+		this.docLoadedFlag = true;
+		this.pendingRanges.clear();
+	}
+
 	setOnStop(callback: () => void): void {
 		this.onStopCallback = callback;
 		if (this.abortedFlag) {
 			callback();
+		}
+	}
+
+	private unblockPendingRanges(): void {
+		if (this.docLoadedFlag || this.pendingRanges.size === 0) {
+			this.pendingRanges.clear();
+			return;
+		}
+		const entries = [...this.pendingRanges.entries()];
+		this.pendingRanges.clear();
+		for (const [begin, length] of entries) {
+			if (this.unblockCount >= MAX_ABORT_UNBLOCK_REQUESTS) break;
+			this.unblockCount++;
+			try {
+				this.onDataRange(begin, new Uint8Array(length));
+			} catch {
+				// Ignore if transport listener is not attached yet or already torn down
+			}
 		}
 	}
 
@@ -614,31 +865,58 @@ class R2PdfRangeTransport extends PDFDataRangeTransport {
 		}
 		this.fatalError = err;
 		this.abortedFlag = true;
+		this.unblockPendingRanges();
 		super.abort();
 		this.onStopCallback?.();
 	}
 
 	override requestDataRange(begin: number, end: number): void {
-		if (this.abortedFlag) return;
 		const length = Math.max(0, Math.min(end, this.reader.size) - begin);
+		if (this.abortedFlag) {
+			if (!this.docLoadedFlag && this.unblockCount < MAX_ABORT_UNBLOCK_REQUESTS) {
+				this.unblockCount++;
+				try {
+					this.onDataRange(begin, new Uint8Array(length));
+				} catch {
+					// Ignore if transport is already torn down
+				}
+			}
+			return;
+		}
 		if (length <= 0) {
 			this.onDataRange(begin, new Uint8Array(0));
 			return;
 		}
 		if (this.rangeRequests >= this.maxRangeRequests) {
+			this.pendingRanges.set(begin, length);
 			this.stopWithError(new RangeBudgetExceededError("chunks", this.maxRangeRequests), "chunks");
 			return;
 		}
 		if (this.rangeBytes + length > this.maxRangeBytes) {
+			this.pendingRanges.set(begin, length);
 			this.stopWithError(new RangeBudgetExceededError("bytes", this.maxRangeBytes), "bytes");
 			return;
 		}
 		this.rangeRequests++;
 		this.rangeBytes += length;
+		this.pendingRanges.set(begin, length);
 		void this.reader
 			.readRange(begin, length)
 			.then((buf) => {
-				if (this.abortedFlag) return;
+				if (this.abortedFlag) {
+					this.pendingRanges.delete(begin);
+					return;
+				}
+				if (buf.byteLength !== length) {
+					this.stopWithError(
+						new Error(
+							`PDF range read size mismatch at offset ${begin}: expected ${length} bytes, got ${buf.byteLength}`,
+						),
+						null,
+					);
+					return;
+				}
+				this.pendingRanges.delete(begin);
 				this.onDataRange(begin, new Uint8Array(buf));
 			})
 			.catch((err) => {
@@ -648,6 +926,7 @@ class R2PdfRangeTransport extends PDFDataRangeTransport {
 
 	override abort(): void {
 		this.abortedFlag = true;
+		this.unblockPendingRanges();
 		super.abort();
 	}
 }
@@ -673,13 +952,19 @@ async function readPdfDocumentMetadata(doc: {
 	}
 }
 
+function escapeInternalPageMarkers(text: string): string {
+	if (!text.includes(PDF_PAGE_MARKER_LINE_PREFIX)) return text;
+	return text.replace(/^<!-- obsidian-pdf-page:/gm, "<!-- obsidian-pdf-page-text:");
+}
+
 export function formatPdfDocumentMarkdown(doc: ParsedPdfDocument): string {
 	const parts: string[] = [];
 	if (doc.metadata.trim()) {
-		parts.push(doc.metadata.trim());
+		parts.push(escapeInternalPageMarkers(doc.metadata.trim()));
 	}
 	for (const p of doc.pages) {
-		parts.push(`### Page ${p.page}\n${p.content}`);
+		const safeContent = escapeInternalPageMarkers(p.content);
+		parts.push(`<!-- obsidian-pdf-page:${p.page} -->\n### Page ${p.page}\n${safeContent}`);
 	}
 	return parts.join("\n\n");
 }
@@ -690,7 +975,7 @@ function buildPdfDocumentOptions(
 	const base = {
 		verbosity: VerbosityLevel.ERRORS,
 		useSystemFonts: true,
-		isEvalSupported: false,
+		useWasm: false,
 		disableFontFace: true,
 		maxImageSize: MAX_PDFJS_IMAGE_PIXELS,
 	};
@@ -709,23 +994,35 @@ function buildPdfDocumentOptions(
 
 /**
  * Strips NUL and disallowed C0/DEL control characters while preserving tabs and newlines.
+ * Fast-paths clean text with zero allocations and slices contiguous runs when stripping.
  */
 export function sanitizeExtractedText(text: string): string {
-	let out = "";
+	let firstBad = -1;
 	for (let i = 0; i < text.length; i++) {
 		const code = text.charCodeAt(i);
-		if (
-			(code >= 0x00 && code <= 0x08) ||
-			code === 0x0b ||
-			code === 0x0c ||
-			(code >= 0x0e && code <= 0x1f) ||
-			code === 0x7f
-		) {
-			continue;
+		if ((code < 0x20 || code === 0x7f) && isDisallowedControlCode(code)) {
+			firstBad = i;
+			break;
 		}
-		out += text[i];
 	}
-	return out;
+	if (firstBad === -1) {
+		return text;
+	}
+	const parts: string[] = [];
+	let sliceStart = 0;
+	for (let i = firstBad; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if ((code < 0x20 || code === 0x7f) && isDisallowedControlCode(code)) {
+			if (i > sliceStart) {
+				parts.push(text.slice(sliceStart, i));
+			}
+			sliceStart = i + 1;
+		}
+	}
+	if (sliceStart < text.length) {
+		parts.push(text.slice(sliceStart));
+	}
+	return parts.join("");
 }
 
 /**
@@ -736,8 +1033,7 @@ export function truncateUtf16Safe(text: string, maxChars: number): string {
 	if (maxChars <= 0) return "";
 	if (text.length <= maxChars) return text;
 	let end = maxChars;
-	const lastCode = text.charCodeAt(end - 1);
-	if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+	if (isHighSurrogate(text.charCodeAt(end - 1))) {
 		end--;
 	}
 	return text.slice(0, end);
@@ -750,17 +1046,11 @@ export function truncateUtf16Safe(text: string, maxChars: number): string {
 function sliceUtf16Safe(text: string, start: number, end: number): string {
 	let s = Math.max(0, Math.min(start, text.length));
 	let e = Math.max(s, Math.min(end, text.length));
-	if (s > 0 && s < text.length) {
-		const firstCode = text.charCodeAt(s);
-		if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
-			s++;
-		}
+	if (s > 0 && s < text.length && isLowSurrogate(text.charCodeAt(s))) {
+		s++;
 	}
-	if (e > s && e < text.length) {
-		const lastCode = text.charCodeAt(e - 1);
-		if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-			e--;
-		}
+	if (e > s && e < text.length && isHighSurrogate(text.charCodeAt(e - 1))) {
+		e--;
 	}
 	return text.slice(s, e);
 }
@@ -782,11 +1072,8 @@ function splitIntoVirtualPages(text: string, chunkChars = VIRTUAL_PAGE_CHARS): P
 				end = paraBreak;
 			} else if (lineBreak >= minBreak) {
 				end = lineBreak;
-			} else if (end > offset) {
-				const lastCode = text.charCodeAt(end - 1);
-				if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-					end--;
-				}
+			} else if (end > offset && isHighSurrogate(text.charCodeAt(end - 1))) {
+				end--;
 			}
 		}
 		if (end <= offset) {
@@ -805,15 +1092,35 @@ function splitIntoVirtualPages(text: string, chunkChars = VIRTUAL_PAGE_CHARS): P
 }
 
 export function parsePdfMarkdown(markdown: string): ParsedPdfDocument {
-	const normalized = sanitizeExtractedText(markdown).replace(/\r\n/g, "\n");
-	const headingRegex = /^###\s+Page\s+(\d+)\s*$/gim;
+	const sanitized = sanitizeExtractedText(markdown);
+	const normalized = sanitized.includes("\r") ? sanitized.replace(/\r\n/g, "\n") : sanitized;
 	const matches: Array<{ page: number; index: number; length: number }> = [];
 
+	const useMarkers = normalized.includes(PDF_PAGE_MARKER_LINE_PREFIX);
+	const regex = new RegExp(
+		useMarkers ? PDF_PAGE_MARKER_REGEX.source : LEGACY_PAGE_HEADING_REGEX.source,
+		useMarkers ? PDF_PAGE_MARKER_REGEX.flags : LEGACY_PAGE_HEADING_REGEX.flags,
+	);
+
 	let match: RegExpExecArray | null;
-	while ((match = headingRegex.exec(normalized)) !== null) {
+	while ((match = regex.exec(normalized)) !== null) {
 		const page = Number(match[1]);
 		if (Number.isInteger(page) && page >= 1) {
 			matches.push({ page, index: match.index, length: match[0].length });
+		}
+	}
+
+	if (matches.length === 0 && useMarkers) {
+		// Fall back to legacy heading matching if marker prefix appeared only inside body text
+		const legacyRegex = new RegExp(
+			LEGACY_PAGE_HEADING_REGEX.source,
+			LEGACY_PAGE_HEADING_REGEX.flags,
+		);
+		while ((match = legacyRegex.exec(normalized)) !== null) {
+			const page = Number(match[1]);
+			if (Number.isInteger(page) && page >= 1) {
+				matches.push({ page, index: match.index, length: match[0].length });
+			}
 		}
 	}
 
@@ -856,38 +1163,23 @@ export function slicePdfPages(
 		charOffset?: number;
 		totalPagesOverride?: number;
 	},
-): {
-	totalPages: number;
-	startPage: number;
-	endPage: number;
-	includedEndPage: number;
-	truncated: boolean;
-	nextPage: number | null;
-	nextCharOffset?: number;
-	metadata: string;
-	content: string;
-} {
+): SlicedPdfPagesResult {
 	const sortedPages = [...doc.pages].sort((a, b) => a.page - b.page);
 	const maxPageNumber = sortedPages.length > 0 ? sortedPages[sortedPages.length - 1].page : 0;
 	const totalPages = Math.max(maxPageNumber, options?.totalPagesOverride ?? 0);
 	const rawStart = options?.startPage ?? 1;
-	const startPage = totalPages === 0 ? 1 : Math.max(1, Math.min(rawStart, totalPages));
-	const requestedEnd = options?.endPage ?? totalPages;
-	const clampedEnd = Math.min(totalPages, Math.max(startPage, requestedEnd));
 	const maxChars = Math.max(1000, Math.min(options?.maxChars ?? 20000, 60000));
 	const rawCharOffset = options?.charOffset ?? 0;
 	const startCharOffset = Number.isInteger(rawCharOffset) && rawCharOffset > 0 ? rawCharOffset : 0;
 
-	const metadataBudget = Math.min(MAX_METADATA_CHARS, Math.floor(maxChars * 0.25));
-	let metadata = "";
-	if (startPage === 1 && startCharOffset === 0 && doc.metadata) {
-		metadata =
-			doc.metadata.length > metadataBudget
-				? `${truncateUtf16Safe(doc.metadata, metadataBudget)}\n... [metadata truncated]`
-				: doc.metadata;
-	}
-
 	if (totalPages === 0) {
+		const metadataBudget = Math.min(MAX_METADATA_CHARS, Math.floor(maxChars * 0.25));
+		const metadata =
+			doc.metadata && startCharOffset === 0
+				? doc.metadata.length > metadataBudget
+					? `${truncateUtf16Safe(doc.metadata, metadataBudget)}\n... [metadata truncated]`
+					: doc.metadata
+				: "";
 		return {
 			totalPages: 0,
 			startPage: 1,
@@ -898,6 +1190,33 @@ export function slicePdfPages(
 			metadata,
 			content: "",
 		};
+	}
+
+	if (rawStart > totalPages) {
+		return {
+			totalPages,
+			startPage: rawStart,
+			endPage: totalPages,
+			includedEndPage: 0,
+			truncated: false,
+			nextPage: null,
+			outOfRange: true,
+			metadata: "",
+			content: "",
+		};
+	}
+
+	const startPage = Math.max(1, rawStart);
+	const requestedEnd = options?.endPage ?? totalPages;
+	const clampedEnd = Math.min(totalPages, Math.max(startPage, requestedEnd));
+
+	const metadataBudget = Math.min(MAX_METADATA_CHARS, Math.floor(maxChars * 0.25));
+	let metadata = "";
+	if (startPage === 1 && startCharOffset === 0 && doc.metadata) {
+		metadata =
+			doc.metadata.length > metadataBudget
+				? `${truncateUtf16Safe(doc.metadata, metadataBudget)}\n... [metadata truncated]`
+				: doc.metadata;
 	}
 
 	const contentBudget = Math.max(500, maxChars - metadata.length);
@@ -929,14 +1248,20 @@ export function slicePdfPages(
 		const p = selected[i];
 		const isFirst = i === 0;
 		const effectiveOffset = isFirst && p.page === startPage ? startCharOffset : 0;
+		const actualStart =
+			effectiveOffset > 0 &&
+			effectiveOffset < p.content.length &&
+			isLowSurrogate(p.content.charCodeAt(effectiveOffset))
+				? effectiveOffset + 1
+				: effectiveOffset;
 		const pageHeader =
-			effectiveOffset > 0
-				? `--- Page ${p.page} (from char ${effectiveOffset}) ---\n`
+			actualStart > 0
+				? `--- Page ${p.page} (from char ${actualStart}) ---\n`
 				: `--- Page ${p.page} ---\n`;
 		const pageBody =
-			effectiveOffset > 0
-				? effectiveOffset < p.content.length
-					? sliceUtf16Safe(p.content, effectiveOffset, p.content.length)
+			actualStart > 0
+				? actualStart < p.content.length
+					? p.content.slice(actualStart)
 					: ""
 				: p.content;
 		const block = `${pageHeader}${pageBody}`;
@@ -949,7 +1274,7 @@ export function slicePdfPages(
 		if (chunks.length === 0 && block.length > contentBudget) {
 			const allowedBodyChars = Math.max(100, contentBudget - pageHeader.length);
 			const clippedBody = truncateUtf16Safe(pageBody, allowedBodyChars);
-			const nextOffset = effectiveOffset + clippedBody.length;
+			const nextOffset = actualStart + clippedBody.length;
 			const hasMoreInPage = nextOffset < p.content.length;
 			chunks.push(
 				hasMoreInPage
@@ -990,40 +1315,126 @@ export function slicePdfPages(
 	};
 }
 
+function escapeRegExpLiteral(str: string): string {
+	return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildPageQueryMatcher(query: string): RegExp | null {
+	const q = query.trim();
+	if (!q) return null;
+	const tokens = q.split(/\s+/).filter(Boolean);
+	if (tokens.length === 0) return null;
+	const pattern = tokens.map(escapeRegExpLiteral).join("\\s+");
+	return new RegExp(pattern, "gi");
+}
+
+function findPageQueryMatches(
+	text: string,
+	matcher: RegExp,
+): { matches: number; snippet: string } | null {
+	matcher.lastIndex = 0;
+	const first = matcher.exec(text);
+	if (!first) return null;
+
+	const firstIdx = first.index;
+	const firstLen = Math.max(1, first[0].length);
+	let count = 1;
+	while (matcher.exec(text) !== null) {
+		count++;
+		if (matcher.lastIndex === firstIdx) break;
+	}
+
+	const start = Math.max(0, firstIdx - 80);
+	const end = Math.min(text.length, firstIdx + firstLen + 140);
+	const rawSnippet = sliceUtf16Safe(text, start, end).replace(/\s+/g, " ").trim();
+	const snippet = `${start > 0 ? "..." : ""}${rawSnippet}${end < text.length ? "..." : ""}`;
+	return { matches: count, snippet };
+}
+
+export function searchPdfPagesWindow(
+	doc: ParsedPdfDocument,
+	query: string,
+	options?: {
+		startPage?: number;
+		endPage?: number;
+		limit?: number;
+	},
+): PdfSearchWindowResult {
+	const sortedPages = [...doc.pages].sort((a, b) => a.page - b.page);
+	const totalPages = sortedPages.length > 0 ? sortedPages[sortedPages.length - 1].page : 0;
+	const matcher = buildPageQueryMatcher(query);
+	if (!matcher || totalPages === 0) {
+		return {
+			totalPages,
+			searchedStartPage: 1,
+			searchedEndPage: 0,
+			nextSearchPage: null,
+			truncated: false,
+			outOfRange: false,
+			matches: [],
+		};
+	}
+
+	const rawStart = options?.startPage ?? 1;
+	if (rawStart > totalPages) {
+		return {
+			totalPages,
+			searchedStartPage: rawStart,
+			searchedEndPage: rawStart - 1,
+			nextSearchPage: null,
+			truncated: false,
+			outOfRange: true,
+			matches: [],
+		};
+	}
+
+	const startPage = Math.max(1, rawStart);
+	const requestedEnd = options?.endPage ?? totalPages;
+	const endPage = Math.min(totalPages, Math.max(startPage, requestedEnd));
+	const safeLimit = Math.max(1, Math.min(options?.limit ?? 20, 50));
+
+	const hits: PdfPageSearchMatch[] = [];
+	let searchedEndPage = startPage - 1;
+	let hitLimitEarly = false;
+
+	for (const p of sortedPages) {
+		if (p.page < startPage) continue;
+		if (p.page > endPage) break;
+		searchedEndPage = p.page;
+		const found = findPageQueryMatches(p.content, matcher);
+		if (!found) continue;
+		hits.push({ page: p.page, matches: found.matches, snippet: found.snippet });
+		if (hits.length >= safeLimit) {
+			hitLimitEarly = true;
+			break;
+		}
+	}
+
+	if (!hitLimitEarly) {
+		searchedEndPage = endPage;
+	}
+
+	const hasMorePages = searchedEndPage < totalPages;
+	const nextSearchPage = hasMorePages ? searchedEndPage + 1 : null;
+	const truncated = hitLimitEarly && searchedEndPage < endPage;
+
+	return {
+		totalPages,
+		searchedStartPage: startPage,
+		searchedEndPage,
+		nextSearchPage,
+		truncated,
+		outOfRange: false,
+		matches: hits,
+	};
+}
+
 export function searchPdfPages(
 	doc: ParsedPdfDocument,
 	query: string,
 	limit = 15,
-): Array<{ page: number; matches: number; snippet: string }> {
-	const q = query.trim();
-	if (!q) return [];
-	const qLower = q.toLowerCase();
-	const safeLimit = Math.max(1, Math.min(limit, 50));
-	const hits: Array<{ page: number; matches: number; snippet: string }> = [];
-
-	for (const p of doc.pages) {
-		const text = p.content;
-		const lower = text.toLowerCase();
-		let idx = lower.indexOf(qLower);
-		if (idx === -1) continue;
-
-		const firstIdx = idx;
-		let count = 0;
-		while (idx !== -1) {
-			count++;
-			idx = lower.indexOf(qLower, idx + qLower.length);
-		}
-
-		const start = Math.max(0, firstIdx - 80);
-		const end = Math.min(text.length, firstIdx + q.length + 140);
-		const rawSnippet = sliceUtf16Safe(text, start, end).replace(/\s+/g, " ").trim();
-		const snippet = `${start > 0 ? "..." : ""}${rawSnippet}${end < text.length ? "..." : ""}`;
-
-		hits.push({ page: p.page, matches: count, snippet });
-		if (hits.length >= safeLimit) break;
-	}
-
-	return hits;
+): PdfPageSearchMatch[] {
+	return searchPdfPagesWindow(doc, query, { limit }).matches;
 }
 
 export async function inspectAndExtractOrSearchPdf(
@@ -1096,8 +1507,6 @@ export async function inspectAndExtractOrSearchPdf(
 	};
 
 	transport?.setOnStop(() => {
-		// Trigger stopPromise immediately; defer loadingTask.destroy() to finally (after
-		// PDF.js's synchronous getRangeReader finishes attaching its own rejection handlers).
 		triggerStop(transport.fatalError ?? new Error("PDF range transport stopped"));
 	});
 
@@ -1112,6 +1521,7 @@ export async function inspectAndExtractOrSearchPdf(
 	try {
 		const doc = await raceStop(loadingTask.promise);
 		docLoaded = true;
+		transport?.markDocLoaded();
 		throwIfAborted();
 		const totalPages = doc.numPages;
 
@@ -1122,10 +1532,9 @@ export async function inspectAndExtractOrSearchPdf(
 
 		// When searching an uncached large/long PDF, search incrementally page-by-page without caching full doc.
 		if (options.query && !fullDocMode) {
-			const q = options.query.trim();
-			const qLower = q.toLowerCase();
+			const matcher = buildPageQueryMatcher(options.query);
 			const safeLimit = Math.max(1, Math.min(options.searchLimit ?? 20, 50));
-			if (totalPages === 0 || !q) {
+			if (totalPages === 0 || !matcher) {
 				return {
 					kind: "searched",
 					result: {
@@ -1142,7 +1551,26 @@ export async function inspectAndExtractOrSearchPdf(
 				};
 			}
 
-			const startPage = Math.max(1, Math.min(options.startPage ?? 1, totalPages));
+			const rawStart = options.startPage ?? 1;
+			if (rawStart > totalPages) {
+				return {
+					kind: "searched",
+					result: {
+						totalPages,
+						searchedStartPage: rawStart,
+						searchedEndPage: rawStart - 1,
+						nextSearchPage: null,
+						extractedCharsInWindow: 0,
+						matches: [],
+						rangeRequests: transport?.rangeRequests ?? 0,
+						rangeBytes: transport?.rangeBytes ?? 0,
+						rangeBudgetReached: false,
+						outOfRange: true,
+					},
+				};
+			}
+
+			const startPage = Math.max(1, rawStart);
 			const maxPages = options.maxSearchPages ?? MAX_STREAMED_SEARCH_PAGES;
 			const requestedEnd = options.endPage ?? totalPages;
 			const endPage = Math.min(
@@ -1150,10 +1578,12 @@ export async function inspectAndExtractOrSearchPdf(
 				Math.max(startPage, Math.min(requestedEnd, startPage + maxPages - 1)),
 			);
 
-			const matches: Array<{ page: number; matches: number; snippet: string }> = [];
+			const matches: PdfPageSearchMatch[] = [];
 			let searchedEndPage = startPage - 1;
 			let extractedCharsInWindow = 0;
 			let rangeBudgetReached = false;
+			let hitLimitEarly = false;
+			let processedInLoop = 0;
 
 			for (let pageNum = startPage; pageNum <= endPage; pageNum++) {
 				throwIfAborted();
@@ -1162,30 +1592,24 @@ export async function inspectAndExtractOrSearchPdf(
 					try {
 						const textContent = await raceStop(page.getTextContent());
 						throwIfAborted();
-						const text = layoutPdfTextItems(textContent.items);
+						const text = layoutPdfTextItems(textContent.items, { pageRotate: page.rotate });
 						searchedEndPage = pageNum;
 						extractedCharsInWindow += text.replace(/\s+/g, "").length;
 
-						const lower = text.toLowerCase();
-						let idx = lower.indexOf(qLower);
-						if (idx !== -1) {
-							const firstIdx = idx;
-							let count = 0;
-							while (idx !== -1) {
-								count++;
-								idx = lower.indexOf(qLower, idx + qLower.length);
-							}
-							const start = Math.max(0, firstIdx - 80);
-							const end = Math.min(text.length, firstIdx + q.length + 140);
-							const rawSnippet = sliceUtf16Safe(text, start, end).replace(/\s+/g, " ").trim();
-							const snippet = `${start > 0 ? "..." : ""}${rawSnippet}${end < text.length ? "..." : ""}`;
-							matches.push({ page: pageNum, matches: count, snippet });
+						const found = findPageQueryMatches(text, matcher);
+						if (found) {
+							matches.push({ page: pageNum, matches: found.matches, snippet: found.snippet });
 							if (matches.length >= safeLimit) {
+								hitLimitEarly = true;
 								break;
 							}
 						}
 					} finally {
 						page.cleanup();
+					}
+					processedInLoop++;
+					if (processedInLoop % PDF_CLEANUP_INTERVAL_PAGES === 0 && pageNum < endPage) {
+						await doc.cleanup().catch(() => {});
 					}
 				} catch (err) {
 					if (signal?.aborted) {
@@ -1213,6 +1637,7 @@ export async function inspectAndExtractOrSearchPdf(
 					rangeRequests: transport?.rangeRequests ?? 0,
 					rangeBytes: transport?.rangeBytes ?? 0,
 					rangeBudgetReached,
+					...(hitLimitEarly && searchedEndPage < endPage ? { truncated: true } : {}),
 					...(rangeBudgetReached && transport?.budgetReason
 						? { rangeBudgetReason: transport.budgetReason }
 						: {}),
@@ -1242,7 +1667,23 @@ export async function inspectAndExtractOrSearchPdf(
 		}
 
 		const rawStart = options.startPage ?? 1;
-		const startPage = fullDocMode ? 1 : Math.max(1, Math.min(rawStart, totalPages));
+		if (!fullDocMode && rawStart > totalPages) {
+			return {
+				kind: "extracted",
+				result: {
+					totalPages,
+					metadata: "",
+					pages: [],
+					fullDocumentExtracted: false,
+					rangeRequests: transport?.rangeRequests ?? 0,
+					rangeBytes: transport?.rangeBytes ?? 0,
+					rangeBudgetReached: false,
+					outOfRange: true,
+				},
+			};
+		}
+
+		const startPage = fullDocMode ? 1 : Math.max(1, rawStart);
 		const maxPerCall = options.maxPagesPerCall ?? MAX_STREAMED_PAGES_PER_CALL;
 		const requestedEnd = options.endPage ?? totalPages;
 		const endPage = fullDocMode
@@ -1261,6 +1702,7 @@ export async function inspectAndExtractOrSearchPdf(
 		const pages: ParsedPdfPage[] = [];
 		let accumulatedChars = 0;
 		let rangeBudgetReached = false;
+		let processedInLoop = 0;
 
 		for (let pageNum = startPage; pageNum <= endPage; pageNum++) {
 			throwIfAborted();
@@ -1269,7 +1711,7 @@ export async function inspectAndExtractOrSearchPdf(
 				try {
 					const textContent = await raceStop(page.getTextContent());
 					throwIfAborted();
-					const text = layoutPdfTextItems(textContent.items);
+					const text = layoutPdfTextItems(textContent.items, { pageRotate: page.rotate });
 					pages.push({ page: pageNum, content: text });
 					if (!fullDocMode) {
 						accumulatedChars += text.length + 24;
@@ -1279,6 +1721,10 @@ export async function inspectAndExtractOrSearchPdf(
 					}
 				} finally {
 					page.cleanup();
+				}
+				processedInLoop++;
+				if (processedInLoop % PDF_CLEANUP_INTERVAL_PAGES === 0 && pageNum < endPage) {
+					await doc.cleanup().catch(() => {});
 				}
 			} catch (err) {
 				if (signal?.aborted) {
@@ -1354,24 +1800,60 @@ export async function inspectAndExtractOrSearchPdf(
 		if (docLoaded || !isRange) {
 			await destroyOnce();
 		} else {
-			// Avoid pdfjs's internal unhandled rejection in pdfManagerReady() while loadDocument() is still
-			// awaiting aborted range reads; once loadingTask.promise settles (resolved or rejected), destroy it.
-			void loadingTask.promise
-				.catch(() => {})
-				.finally(() => {
+			// Wait briefly for unblocked range readers to settle loadingTask.promise cleanly
+			// so destroyOnce() frees ChunkedStream/PDFWorker without triggering pdfjs's
+			// mid-load pdfManagerReady() unhandled rejection.
+			let settled = false;
+			const settledPromise = loadingTask.promise
+				.then(
+					() => {
+						settled = true;
+					},
+					() => {
+						settled = true;
+					},
+				)
+				.catch(() => {
+					settled = true;
+				});
+			let settleTimer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				await Promise.race([
+					settledPromise,
+					new Promise<void>((resolve) => {
+						settleTimer = setTimeout(resolve, PRELOAD_SETTLE_WAIT_MS);
+					}),
+				]);
+			} finally {
+				if (settleTimer !== undefined) {
+					clearTimeout(settleTimer);
+				}
+			}
+			if (settled) {
+				await destroyOnce();
+			} else {
+				void settledPromise.finally(() => {
 					void destroyOnce();
 				});
+			}
 		}
 	}
 }
 
 export function arrayBufferToBase64(buffer: ArrayBuffer): string {
 	const bytes = new Uint8Array(buffer);
-	const CHUNK_SIZE = 0x8000;
+	if (bytes.byteLength === 0) return "";
+	const maybeNative = bytes as Uint8Array & { toBase64?: () => string };
+	if (typeof maybeNative.toBase64 === "function") {
+		return maybeNative.toBase64();
+	}
+	// Encode in 3-byte-aligned chunks directly to base64 to avoid allocating a full-size
+	// intermediate binary string before calling btoa().
+	const CHUNK_SIZE = 3 * 8192;
 	const parts: string[] = [];
 	for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
 		const slice = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length));
-		parts.push(String.fromCharCode(...slice));
+		parts.push(btoa(String.fromCharCode(...slice)));
 	}
-	return btoa(parts.join(""));
+	return parts.join("");
 }

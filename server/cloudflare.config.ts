@@ -44,11 +44,15 @@ function readDeployConfig(): DeployConfig {
 }
 
 function resolveSetting(envKey: string, fileValue: string | undefined, fallback = ""): string {
-	const envVal = process.env[envKey];
-	if (envVal !== undefined) {
-		return cleanValue(envVal);
+	const cleanedEnv = cleanValue(process.env[envKey]);
+	if (cleanedEnv) {
+		return cleanedEnv;
 	}
 	return cleanValue(fileValue) || fallback;
+}
+
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function hasOptionalSecret(secretKey: string): boolean {
@@ -58,7 +62,7 @@ function hasOptionalSecret(secretKey: string): boolean {
 		customSecretsPath || join(dirname(fileURLToPath(import.meta.url)), ".dev.vars");
 	if (!existsSync(secretsPath)) return false;
 	const lines = readFileSync(secretsPath, "utf8").split(/\r?\n/);
-	const regex = new RegExp(`^\\s*(?:export\\s+)?${secretKey}\\s*=(.*)$`);
+	const regex = new RegExp(`^\\s*(?:export\\s+)?${escapeRegExp(secretKey)}\\s*=(.*)$`);
 	for (const line of lines) {
 		const m = line.match(regex);
 		if (!m) continue;
@@ -107,16 +111,15 @@ export default defineConfig({
 		exports: {
 			SyncHub: exports.durableObject({ storage: "sqlite" }),
 		},
-		...(routePattern
-			? {
-					triggers: [
-						triggers.fetch({
-							pattern: routePattern,
-							...(zone ? { zone } : {}),
-						}),
-					],
-				}
-			: {}),
+		triggers: routePattern
+			? [
+					triggers.fetch({
+						pattern: routePattern,
+						...(zone ? { zone } : {}),
+					}),
+					triggers.scheduled({ schedule: "0 3 * * *" }),
+				]
+			: [triggers.scheduled({ schedule: "0 3 * * *" })],
 		observability: {
 			enabled: true,
 			redactQueryString: true,

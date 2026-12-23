@@ -1,11 +1,23 @@
-import { App, Modal, Setting } from "obsidian";
+import { App, Modal, Notice, Setting } from "obsidian";
 import { formatLogTimestamp, formatPhaseLabel, formatSyncSummaryParts } from "./format";
-import { tr } from "./i18n";
+import { formatLocaleDateTime, getLocale, tr } from "./i18n";
 import type ObsidianCloudSyncPlugin from "./main";
 import type { MassDeleteGuardError } from "./sync-engine";
 
 export class SyncStatusModal extends Modal {
 	private unsubscribe: (() => void) | null = null;
+	private untrackModal: (() => void) | null = null;
+	private statusLineEl: HTMLElement | null = null;
+	private trackedLineEl: HTMLElement | null = null;
+	private realtimeLineEl: HTMLElement | null = null;
+	private lastSyncLineEl: HTMLElement | null = null;
+	private lastChangesLineEl: HTMLElement | null = null;
+	private errorsWrapEl: HTMLElement | null = null;
+	private logBoxEl: HTMLElement | null = null;
+	private syncBtnEl: HTMLButtonElement | null = null;
+	private clearBtnEl: HTMLButtonElement | null = null;
+	private lastErrorKey = "";
+	private lastLogKey = "";
 
 	constructor(
 		app: App,
@@ -15,12 +27,14 @@ export class SyncStatusModal extends Modal {
 	}
 
 	onOpen(): void {
+		this.untrackModal = this.plugin.trackModal(this);
 		this.titleEl.setText(
-			tr("Cloudflare R2 Sync · 同步状态与日志", "Cloudflare R2 Sync · Status & logs"),
+			tr("Cloudflare R2 Sync · 同步状态与日志", "Cloudflare R2 Sync · Status and logs"),
 		);
-		this.render();
+		this.buildLayout();
+		this.update();
 		this.unsubscribe = this.plugin.subscribeStatus(() => {
-			this.render();
+			this.update();
 		});
 	}
 
@@ -29,16 +43,62 @@ export class SyncStatusModal extends Modal {
 			this.unsubscribe();
 			this.unsubscribe = null;
 		}
+		this.untrackModal?.();
+		this.untrackModal = null;
+		this.statusLineEl = null;
+		this.trackedLineEl = null;
+		this.realtimeLineEl = null;
+		this.lastSyncLineEl = null;
+		this.lastChangesLineEl = null;
+		this.errorsWrapEl = null;
+		this.logBoxEl = null;
+		this.syncBtnEl = null;
+		this.clearBtnEl = null;
+		this.lastErrorKey = "";
+		this.lastLogKey = "";
 		this.contentEl.empty();
 	}
 
-	private render(): void {
+	private buildLayout(): void {
 		const { contentEl } = this;
 		contentEl.empty();
-		const snap = this.plugin.getStatusSnapshot();
-		const trackedCount = Object.keys(this.plugin.syncState.syncedFiles).length;
 
 		const metaEl = contentEl.createDiv({ cls: "cloud-sync-modal-summary" });
+		this.statusLineEl = metaEl.createDiv();
+		this.trackedLineEl = metaEl.createDiv();
+		this.realtimeLineEl = metaEl.createDiv();
+		this.lastSyncLineEl = metaEl.createDiv();
+		this.lastChangesLineEl = metaEl.createDiv();
+
+		this.errorsWrapEl = contentEl.createDiv();
+
+		new Setting(contentEl).setName(tr("最近同步日志", "Recent sync logs")).setHeading();
+		this.logBoxEl = contentEl.createDiv({ cls: "cloud-sync-log-box" });
+
+		const btnRow = contentEl.createDiv({ cls: "cloud-sync-settings-actions" });
+		this.syncBtnEl = btnRow.createEl("button", {
+			text: tr("立即同步", "Sync now"),
+			cls: "mod-cta",
+		});
+		this.syncBtnEl.addEventListener("click", () => {
+			void this.plugin.triggerSync(true);
+		});
+
+		this.clearBtnEl = btnRow.createEl("button", { text: tr("清空日志", "Clear logs") });
+		this.clearBtnEl.addEventListener("click", () => {
+			this.plugin.clearLogs();
+		});
+
+		const closeBtn = btnRow.createEl("button", { text: tr("关闭", "Close") });
+		closeBtn.addEventListener("click", () => this.close());
+	}
+
+	private update(): void {
+		if (!this.statusLineEl || !this.logBoxEl) return;
+		const snap = this.plugin.getStatusSnapshot();
+		const trackedCount = Object.keys(this.plugin.syncState.syncedFiles).length;
+		const locale = getLocale();
+
 		const chunkSuffix =
 			snap.status === "syncing" && snap.chunkTotal
 				? tr(
@@ -49,8 +109,8 @@ export class SyncStatusModal extends Modal {
 		const pauseSuffix = this.plugin.settings.autoSyncPaused
 			? tr("（自动同步已暂停）", " (auto-sync paused)")
 			: "";
-		metaEl.createDiv({
-			text: `${tr("当前状态：", "Status: ")}${
+		this.statusLineEl.setText(
+			`${tr("当前状态：", "Status: ")}${
 				snap.status === "syncing"
 					? tr(
 							`正在${formatPhaseLabel(snap.phase)} (${snap.current}/${snap.total}${chunkSuffix})`,
@@ -64,13 +124,15 @@ export class SyncStatusModal extends Modal {
 								? tr("同步正常", "Up to date")
 								: tr("空闲", "Idle")
 			}${pauseSuffix}`,
-		});
-		metaEl.createDiv({
-			text: tr(
+		);
+
+		this.trackedLineEl?.setText(
+			tr(
 				`本地已追踪文件：${trackedCount} 个 · 远端游标 seq=${this.plugin.syncState.lastSeq}`,
 				`Tracked files: ${trackedCount} · Remote cursor seq=${this.plugin.syncState.lastSeq}`,
 			),
-		});
+		);
+
 		const rtState = this.plugin.getRealtimeState();
 		const rtText =
 			rtState === "connected"
@@ -80,89 +142,110 @@ export class SyncStatusModal extends Modal {
 					: this.plugin.settings.realtimeSyncEnabled && !this.plugin.settings.autoSyncPaused
 						? tr("未连接（将自动重连）", "Disconnected (auto-reconnecting)")
 						: tr("已关闭", "Disabled");
-		metaEl.createDiv({
-			text: tr(`实时推送 (WebSocket)：${rtText}`, `Realtime push (WebSocket): ${rtText}`),
-		});
-		metaEl.createDiv({
-			text: tr(
-				`上次同步时间：${snap.lastSyncAt ? new Date(snap.lastSyncAt).toLocaleString() : "尚未同步"}`,
-				`Last synced: ${snap.lastSyncAt ? new Date(snap.lastSyncAt).toLocaleString() : "Never"}`,
+		this.realtimeLineEl?.setText(
+			tr(`实时推送 (WebSocket)：${rtText}`, `Realtime push (WebSocket): ${rtText}`),
+		);
+
+		this.lastSyncLineEl?.setText(
+			tr(
+				`上次同步时间：${snap.lastSyncAt ? formatLocaleDateTime(snap.lastSyncAt) : "尚未同步"}`,
+				`Last synced: ${snap.lastSyncAt ? formatLocaleDateTime(snap.lastSyncAt) : "Never"}`,
 			),
-		});
+		);
 
 		const effectiveStats = snap.lastChangeStats ?? snap.lastStats;
-		if (effectiveStats) {
-			const s = effectiveStats;
-			const tag = snap.lastChangeAt
-				? tr(`（${formatLogTimestamp(snap.lastChangeAt)}）`, ` (${formatLogTimestamp(snap.lastChangeAt)})`)
-				: "";
-			metaEl.createDiv({
-				text: tr(
-					`最近更新${tag}：${formatSyncSummaryParts(s)}`,
-					`Last changes${tag}: ${formatSyncSummaryParts(s)}`,
-				),
-			});
-		}
-
-		if (snap.lastError) {
-			const errBox = contentEl.createDiv({ cls: "cloud-sync-error-box" });
-			errBox.setText(tr(`最近错误：${snap.lastError}`, `Last error: ${snap.lastError}`));
-		}
-
-		if (snap.lastStats && snap.lastStats.errors.length > 0) {
-			const errList = contentEl.createDiv({ cls: "cloud-sync-error-box" });
-			errList.createEl("strong", { text: tr("单文件错误明细：", "Per-file errors:") });
-			const ul = errList.createEl("ul");
-			for (const e of snap.lastStats.errors) {
-				ul.createEl("li", { text: `${e.path}: ${e.message}` });
+		if (this.lastChangesLineEl) {
+			if (effectiveStats) {
+				const tag = snap.lastChangeAt
+					? tr(
+							`（${formatLogTimestamp(snap.lastChangeAt)}）`,
+							` (${formatLogTimestamp(snap.lastChangeAt)})`,
+						)
+					: "";
+				this.lastChangesLineEl.toggleClass("cloud-sync-hidden", false);
+				this.lastChangesLineEl.setText(
+					tr(
+						`最近更新${tag}：${formatSyncSummaryParts(effectiveStats)}`,
+						`Last changes${tag}: ${formatSyncSummaryParts(effectiveStats)}`,
+					),
+				);
+			} else {
+				this.lastChangesLineEl.toggleClass("cloud-sync-hidden", true);
 			}
 		}
 
-		new Setting(contentEl).setName(tr("最近同步日志", "Recent sync logs")).setHeading();
-		const logBox = contentEl.createDiv({ cls: "cloud-sync-log-box" });
-		if (snap.logs.length === 0) {
-			logBox.createDiv({
-				cls: "cloud-sync-log-empty",
-				text: tr("暂无日志记录。", "No log entries yet."),
-			});
-		} else {
-			for (const entry of [...snap.logs].reverse()) {
-				const row = logBox.createDiv({ cls: `cloud-sync-log-row is-${entry.level}` });
-				row.setText(`[${formatLogTimestamp(entry.time)}] ${entry.message}`);
+		// Patch error boxes only when error payload changes so text selection stays intact.
+		if (this.errorsWrapEl) {
+			const fileErrors = snap.lastStats?.errors ?? [];
+			const errKey = JSON.stringify([locale, snap.lastError, fileErrors]);
+			if (errKey !== this.lastErrorKey) {
+				this.lastErrorKey = errKey;
+				this.errorsWrapEl.empty();
+				if (snap.lastError) {
+					const errBox = this.errorsWrapEl.createDiv({ cls: "cloud-sync-error-box" });
+					errBox.setText(tr(`最近错误：${snap.lastError}`, `Last error: ${snap.lastError}`));
+				}
+				if (fileErrors.length > 0) {
+					const errList = this.errorsWrapEl.createDiv({ cls: "cloud-sync-error-box" });
+					errList.createEl("strong", { text: tr("单文件错误明细：", "Per-file errors:") });
+					const ul = errList.createEl("ul", { cls: "cloud-sync-error-list" });
+					for (const e of fileErrors) {
+						ul.createEl("li", { text: `${e.path}: ${e.message}` });
+					}
+				}
 			}
 		}
 
-		const btnRow = contentEl.createDiv({ cls: "cloud-sync-settings-actions" });
-		const syncBtn = btnRow.createEl("button", {
-			text: this.plugin.isSyncing() ? tr("同步中...", "Syncing...") : tr("立即同步", "Sync now"),
-			cls: "mod-cta",
-		});
-		syncBtn.disabled = this.plugin.isSyncing();
-		syncBtn.addEventListener("click", () => {
-			void this.plugin.triggerSync(true);
-		});
+		// Patch log rows only when logs change, preserving scroll position.
+		const lastEntry = snap.logs[snap.logs.length - 1];
+		const logKey = `${locale}|${snap.logs.length}|${lastEntry?.time ?? 0}|${lastEntry?.level ?? ""}|${lastEntry?.message ?? ""}`;
+		if (logKey !== this.lastLogKey) {
+			this.lastLogKey = logKey;
+			const prevScrollTop = this.logBoxEl.scrollTop;
+			this.logBoxEl.empty();
+			if (snap.logs.length === 0) {
+				this.logBoxEl.createDiv({
+					cls: "cloud-sync-log-empty",
+					text: tr("暂无日志记录。", "No log entries yet."),
+				});
+			} else {
+				for (const entry of [...snap.logs].reverse()) {
+					const row = this.logBoxEl.createDiv({ cls: `cloud-sync-log-row is-${entry.level}` });
+					row.setText(`[${formatLogTimestamp(entry.time)}] ${entry.message}`);
+				}
+			}
+			if (prevScrollTop > 4) {
+				this.logBoxEl.scrollTop = prevScrollTop;
+			}
+		}
 
-		const clearBtn = btnRow.createEl("button", { text: tr("清空日志", "Clear logs") });
-		clearBtn.disabled = snap.logs.length === 0;
-		clearBtn.addEventListener("click", () => {
-			this.plugin.clearLogs();
-		});
+		if (this.syncBtnEl) {
+			const syncing = this.plugin.isSyncing();
+			const updating = this.plugin.getUpdateState().updating;
+			this.syncBtnEl.disabled = syncing || updating;
+			this.syncBtnEl.setText(syncing ? tr("同步中...", "Syncing...") : tr("立即同步", "Sync now"));
+		}
 
-		const closeBtn = btnRow.createEl("button", { text: tr("关闭", "Close") });
-		closeBtn.addEventListener("click", () => this.close());
+		if (this.clearBtnEl) {
+			this.clearBtnEl.disabled = snap.logs.length === 0;
+		}
 	}
 }
 
 export class MassDeleteConfirmModal extends Modal {
+	private untrackModal: (() => void) | null = null;
+
 	constructor(
 		app: App,
 		private readonly plugin: ObsidianCloudSyncPlugin,
 		private readonly guard: MassDeleteGuardError,
+		private readonly onClosed?: () => void,
 	) {
 		super(app);
 	}
 
 	onOpen(): void {
+		this.untrackModal = this.plugin.trackModal(this);
 		this.titleEl.setText(
 			tr(
 				"Cloudflare R2 Sync · 批量删除保护已暂停自动同步",
@@ -177,7 +260,6 @@ export class MassDeleteConfirmModal extends Modal {
 				? Math.round((this.guard.deleteCount / this.guard.trackedCount) * 100)
 				: 100;
 
-		contentEl.createEl("p", { text: this.guard.message });
 		contentEl.createDiv({
 			cls: "cloud-sync-error-box",
 			text: tr(
@@ -201,7 +283,7 @@ export class MassDeleteConfirmModal extends Modal {
 		if (this.guard.samplePaths.length > 0) {
 			const listWrap = contentEl.createDiv({ cls: "cloud-sync-error-box" });
 			listWrap.createEl("strong", { text: tr("受影响文件示例：", "Sample affected files:") });
-			const ul = listWrap.createEl("ul");
+			const ul = listWrap.createEl("ul", { cls: "cloud-sync-error-list" });
 			for (const p of this.guard.samplePaths) {
 				ul.createEl("li", { text: p });
 			}
@@ -240,6 +322,8 @@ export class MassDeleteConfirmModal extends Modal {
 			if (!guardCheckbox.checked) return;
 			void this.confirmAndProceed(proceedBtn, keepPausedBtn, guardCheckbox);
 		});
+
+		keepPausedBtn.focus();
 	}
 
 	private async confirmAndProceed(
@@ -250,17 +334,31 @@ export class MassDeleteConfirmModal extends Modal {
 		proceedBtn.disabled = true;
 		keepPausedBtn.disabled = true;
 		guardCheckbox.disabled = true;
-		proceedBtn.setText(tr("正在执行同步...", "Running sync..."));
-
 		this.close();
 		// Keep autoSyncPaused=true until the mass-delete sync finishes cleanly.
 		const completed = await this.plugin.triggerSync(true, "manual", { allowMassDelete: true });
-		if (completed && !this.plugin.isUnloaded()) {
+		if (this.plugin.isUnloaded()) return;
+		if (completed) {
 			await this.plugin.setAutoSyncPaused(false);
+			new Notice(
+				tr("批量删除同步已完成，已自动恢复自动同步。", "Mass-delete sync finished; auto-sync resumed."),
+				5000,
+			);
+		} else {
+			new Notice(
+				tr(
+					"同步未完全成功，自动同步将继续保持暂停以便检查。",
+					"Sync did not finish cleanly; auto-sync remains paused for safety.",
+				),
+				6000,
+			);
 		}
 	}
 
 	onClose(): void {
+		this.untrackModal?.();
+		this.untrackModal = null;
+		this.onClosed?.();
 		this.contentEl.empty();
 	}
 }

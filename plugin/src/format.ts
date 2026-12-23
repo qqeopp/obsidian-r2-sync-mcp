@@ -1,15 +1,19 @@
 import { tr } from "./i18n";
-import type { SyncProgressEvent, SyncStats } from "./sync-engine";
+import type { SyncProgressEvent, SyncStats } from "./sync-types";
 
 export function basenameOf(path?: string): string {
 	if (!path) return "";
-	const idx = path.lastIndexOf("/");
-	return idx >= 0 ? path.slice(idx + 1) : path;
+	const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
+	const idx = normalized.lastIndexOf("/");
+	return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
 
 export function truncateLabel(text: string, maxLen = 28): string {
-	if (text.length <= maxLen) return text;
-	return `${text.slice(0, maxLen - 1)}…`;
+	if (maxLen <= 0) return "";
+	const chars = Array.from(text);
+	if (chars.length <= maxLen) return text;
+	if (maxLen === 1) return "…";
+	return `${chars.slice(0, maxLen - 1).join("")}…`;
 }
 
 export function truncateErrorText(text: string, maxLen = 200): string {
@@ -67,14 +71,17 @@ export function formatSyncSummaryParts(stats: SyncStats): string {
 }
 
 export function formatBytes(bytes: number): string {
-	if (bytes < 1024) return `${bytes} B`;
+	if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+	if (bytes < 1024) return `${Math.round(bytes)} B`;
 	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-	return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+	if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+	return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 export function formatQuotaBytes(bytes: number): string {
-	if (bytes < 1024) return `${bytes} B`;
-	if (bytes < 1000 * 1000) return `${(bytes / 1024).toFixed(1)} KB`;
+	if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+	if (bytes < 1000) return `${Math.round(bytes)} B`;
+	if (bytes < 1000 * 1000) return `${(bytes / 1000).toFixed(1)} KB`;
 	if (bytes < 1000 * 1000 * 1000) return `${(bytes / (1000 * 1000)).toFixed(1)} MB`;
 	return `${(bytes / (1000 * 1000 * 1000)).toFixed(2)} GB`;
 }
@@ -243,6 +250,16 @@ export function validateServerUrl(raw: string): ServerUrlValidationResult {
 			error: tr(
 				"服务器地址不应包含用户名或密码，请仅填写 HTTPS 基础地址。",
 				"Server URL must not include credentials; provide the base HTTPS URL only.",
+			),
+		};
+	}
+
+	if (parsed.search || parsed.hash) {
+		return {
+			ok: false,
+			error: tr(
+				"服务器地址不应包含查询参数或锚点（? / #），请仅填写基础地址。",
+				"Server URL must not include query parameters or fragments; provide the base URL only.",
 			),
 		};
 	}

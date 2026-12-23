@@ -133,12 +133,23 @@ export function ensureSecretsFile({ secretsPath, rotateSecrets, dryRun, printSec
 	const seen = new Set();
 	const actions = {};
 	const finalValues = {};
-	const nextLines = lines.map((line) => {
+	let removedDuplicates = false;
+	const nextLines = [];
+	for (const line of lines) {
 		const match = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/);
-		if (!match) return line;
+		if (!match) {
+			nextLines.push(line);
+			continue;
+		}
 		const key = match[1];
 		if (key !== "SYNC_TOKEN" && key !== "ADMIN_PASSWORD") {
-			return line;
+			nextLines.push(line);
+			continue;
+		}
+		if (seen.has(key)) {
+			// Drop duplicate secret definitions so rotation and runtime loading stay unambiguous.
+			removedDuplicates = true;
+			continue;
 		}
 		seen.add(key);
 		const current = unquoteEnvValue(match[2]);
@@ -146,12 +157,13 @@ export function ensureSecretsFile({ secretsPath, rotateSecrets, dryRun, printSec
 			const generated = generators[key]();
 			finalValues[key] = generated;
 			actions[key] = rotateSecrets ? "rotated" : current ? "replaced-placeholder" : "populated";
-			return `${key}=${generated}`;
+			nextLines.push(`${key}=${generated}`);
+			continue;
 		}
 		finalValues[key] = current;
 		actions[key] = current.length < 16 ? "preserved-short-warning" : "preserved";
-		return line;
-	});
+		nextLines.push(line);
+	}
 
 	for (const key of ["SYNC_TOKEN", "ADMIN_PASSWORD"]) {
 		if (!seen.has(key)) {
@@ -170,6 +182,7 @@ export function ensureSecretsFile({ secretsPath, rotateSecrets, dryRun, printSec
 
 	const changed =
 		!exists ||
+		removedDuplicates ||
 		Object.values(actions).some(
 			(a) =>
 				a === "created" ||
@@ -271,13 +284,68 @@ function runCf(args, { env, parseJson = true, inherit = false } = {}) {
 	}
 }
 
-function buildCfEnv(configPath, accountId) {
+function buildCfEnv(configPath, accountId, secretsFile) {
 	const env = { ...process.env, CF_DEPLOY_CONFIG: configPath };
+	if (secretsFile) {
+		env.CF_SECRETS_FILE = secretsFile;
+	}
 	if (accountId) {
 		env.CLOUDFLARE_ACCOUNT_ID = accountId;
 		env.CF_ACCOUNT_ID = accountId;
 	}
 	return env;
+}
+
+function listAllKvNamespaces(env) {
+	const all = [];
+	const maxPages = 20;
+	for (let page = 1; page <= maxPages; page++) {
+		const kvPage = runCf(
+			["kv", "namespaces", "list", "--per-page", "100", "--page", String(page)],
+			{ env, parseJson: true },
+		);
+		const items = Array.isArray(kvPage) ? kvPage : [];
+		all.push(...items);
+		if (items.length < 100) break;
+	}
+	return all;
+}
+
+function applyD1MigrationsIdempotent(d1Id, opts, env) {
+	const migArgs = ["d1", "migrations", "apply", d1Id];
+	if (opts.dryRun) migArgs.push("--dry-run");
+	console.log(`[cf] Applying D1 migrations for ${d1Id}${opts.dryRun ? " (dry-run)" : ""}...`);
+	try {
+		const output = runCf(migArgs, { env, parseJson: false, inherit: false });
+		if (output?.trim()) console.log(output.trim());
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		if (/duplicate column name:\s*r2_key/i.test(msg)) {
+			console.warn(
+				"[cf] Detected pre-existing 'r2_key' column added by runtime ensureSchema(). Applying remaining idempotent indexes/tables...",
+			);
+			const idempotentSql = [
+				`CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files (deleted, sha256)`,
+				`CREATE INDEX IF NOT EXISTS idx_revisions_sha256 ON revisions (sha256)`,
+				`CREATE TABLE IF NOT EXISTS note_search_index (path TEXT PRIMARY KEY, version INTEGER NOT NULL, updated_at INTEGER NOT NULL, content TEXT NOT NULL, path_lower TEXT, content_lower TEXT)`,
+				`CREATE INDEX IF NOT EXISTS idx_note_search_updated ON note_search_index (updated_at DESC)`,
+				`CREATE TABLE IF NOT EXISTS multipart_uploads (upload_id TEXT PRIMARY KEY, path TEXT NOT NULL, r2_key TEXT NOT NULL, expected_sha256 TEXT, expected_size INTEGER, created_at INTEGER NOT NULL)`,
+				`CREATE INDEX IF NOT EXISTS idx_multipart_uploads_created ON multipart_uploads (created_at)`,
+				`CREATE INDEX IF NOT EXISTS idx_files_deleted_updated ON files (deleted, updated_at DESC, path ASC)`,
+				`CREATE INDEX IF NOT EXISTS idx_files_lower_path ON files (deleted, lower(path))`,
+				`CREATE INDEX IF NOT EXISTS idx_revisions_path_version_id ON revisions (path, version DESC, id DESC)`,
+			].join("; ");
+			if (!opts.dryRun) {
+				runCf(["d1", "execute", d1Id, "--command", idempotentSql], {
+					env,
+					parseJson: false,
+					inherit: true,
+				});
+			}
+			return;
+		}
+		throw err;
+	}
 }
 
 function ensureCloudflareResources(opts) {
@@ -287,7 +355,7 @@ function ensureCloudflareResources(opts) {
 		cleanConfigValue(process.env.CLOUDFLARE_ACCOUNT_ID) ||
 		cleanConfigValue(config.accountId);
 
-	let env = buildCfEnv(opts.configFile, accountId);
+	let env = buildCfEnv(opts.configFile, accountId, opts.secretsFile);
 
 	console.log("[cf] Checking Cloudflare authentication...");
 	runCf(["auth", "whoami", "--json"], { env, parseJson: true });
@@ -300,11 +368,16 @@ function ensureCloudflareResources(opts) {
 				"No Cloudflare accounts found. Set accountId in deploy.config.json or CF_ACCOUNT_ID.",
 			);
 		}
+		if (list.length > 1) {
+			console.warn(
+				`[cf] Found ${list.length} Cloudflare accounts; auto-selecting the first one (${list[0].id}). Set accountId in deploy.config.json or CF_ACCOUNT_ID to target a different account.`,
+			);
+		}
 		accountId = list[0].id;
 		console.log(`[cf] Selected account ${accountId} (${list[0].name || "default"})`);
 	}
 	config.accountId = accountId;
-	env = buildCfEnv(opts.configFile, accountId);
+	env = buildCfEnv(opts.configFile, accountId, opts.secretsFile);
 
 	const workerName = cleanConfigValue(config.workerName) || "obsidian-cloud-sync";
 	const bucketName = cleanConfigValue(config.bucketName) || "obsidian-vault";
@@ -369,11 +442,8 @@ function ensureCloudflareResources(opts) {
 	// 3. KV Namespace
 	let kvId = cleanConfigValue(config.kvNamespaceId);
 	if (!kvId) {
-		const kvList = runCf(["kv", "namespaces", "list", "--per-page", "100"], {
-			env,
-			parseJson: true,
-		});
-		const foundKv = (Array.isArray(kvList) ? kvList : []).find((ns) => ns.title === kvTitle);
+		const kvList = listAllKvNamespaces(env);
+		const foundKv = kvList.find((ns) => ns.title === kvTitle);
 		if (foundKv) {
 			kvId = foundKv.id || "";
 			console.log(`[cf] KV namespace "${kvTitle}": exists (${kvId})`);
@@ -409,10 +479,7 @@ function ensureCloudflareResources(opts) {
 
 	// 4. D1 Migrations
 	if (d1Id) {
-		const migArgs = ["d1", "migrations", "apply", d1Id];
-		if (opts.dryRun) migArgs.push("--dry-run");
-		console.log(`[cf] Applying D1 migrations for ${d1Id}${opts.dryRun ? " (dry-run)" : ""}...`);
-		runCf(migArgs, { env, parseJson: false, inherit: true });
+		applyD1MigrationsIdempotent(d1Id, opts, env);
 	} else {
 		console.log("[cf] [dry-run] Skipping D1 migrations (D1 database not created yet).");
 	}

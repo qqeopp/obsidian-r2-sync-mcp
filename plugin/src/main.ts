@@ -1,10 +1,8 @@
-import { apiVersion, Notice, Platform, Plugin, setIcon, TAbstractFile, TFile } from "obsidian";
+import { apiVersion, type Modal, Notice, Platform, Plugin, TAbstractFile, TFile } from "obsidian";
 import { CloudSyncApiClient, type R2UsageInfo } from "./api-client";
 import {
 	basenameOf,
-	formatClock,
 	formatDurationMs,
-	formatLargeTransferParts,
 	formatPhaseLabel,
 	formatQuotaBytes,
 	formatSyncSummaryParts,
@@ -22,6 +20,7 @@ import {
 	generateDeviceId,
 	sanitizeLoadedSettings,
 } from "./settings";
+import { StatusBarController } from "./status-bar";
 import {
 	MassDeleteGuardError,
 	normalizeVaultRelPath,
@@ -31,8 +30,8 @@ import {
 	type SyncProgressEvent,
 	type SyncState,
 	type SyncStats,
-	type SyncTransferEvent,
 } from "./sync-engine";
+import { LargeTransferPillController } from "./transfer-pill";
 import {
 	checkForPluginUpdate,
 	installPluginUpdate,
@@ -63,7 +62,7 @@ export interface SyncRunSnapshot {
 	logs: SyncLogEntry[];
 }
 
-interface PersistedPluginData {
+export interface PersistedPluginData {
 	settings: CloudSyncSettings;
 	syncState: SyncState;
 	lastSyncAt?: number | null;
@@ -82,19 +81,260 @@ const DEFAULT_SYNC_STATE: SyncState = {
 
 const MAX_LOG_ENTRIES = 100;
 const FOCUS_SYNC_COOLDOWN_MS = 15_000;
+const WAKE_EVENT_COALESCE_MS = 1_000;
+const NOOP_LAST_SYNC_PERSIST_INTERVAL_MS = 15 * 60_000;
 const REALTIME_DISCONNECT_LOG_DELAY_MS = 10_000;
 const REALTIME_DISCONNECT_BURST_WINDOW_MS = 5 * 60_000;
 const REALTIME_DISCONNECT_BURST_THRESHOLD = 3;
 const BLOCKED_QUOTA_REFRESH_MS = 60_000;
-const LARGE_TRANSFER_SHOW_DELAY_MS = 400;
-const LARGE_TRANSFER_HIDE_CLEANUP_MS = 250;
+const NON_RETRYING_REALTIME_CODES = new Set([401, 403, 1008, 4001, 4002, 4003, 4401, 4403]);
 
-interface ActiveLargeTransfer {
-	direction: "upload" | "download";
-	path: string;
-	sizeBytes: number;
-	chunkCurrent?: number;
-	chunkTotal?: number;
+/**
+ * Single-flight coalescing persistence queue: while a write is in flight, any number of
+ * concurrent `save()` requests collapse into at most one follow-up write, and callers
+ * requesting during an active write resolve only after the follow-up write commits.
+ */
+export class CoalescingSaver {
+	private running = false;
+	private dirty = false;
+	private nextRun: Promise<void> | null = null;
+	private resolveNext: (() => void) | null = null;
+	private rejectNext: ((err: unknown) => void) | null = null;
+
+	constructor(private readonly persist: () => Promise<void>) {}
+
+	isRunning(): boolean {
+		return this.running;
+	}
+
+	hasPending(): boolean {
+		return this.running || this.dirty;
+	}
+
+	save(): Promise<void> {
+		if (!this.running) {
+			return this.startRun();
+		}
+		this.dirty = true;
+		if (!this.nextRun) {
+			this.nextRun = new Promise<void>((resolve, reject) => {
+				this.resolveNext = resolve;
+				this.rejectNext = reject;
+			});
+		}
+		return this.nextRun;
+	}
+
+	private startRun(): Promise<void> {
+		this.running = true;
+		this.dirty = false;
+		return (async () => {
+			try {
+				await this.persist();
+			} finally {
+				this.running = false;
+				if (this.dirty) {
+					const resolve = this.resolveNext;
+					const reject = this.rejectNext;
+					this.nextRun = null;
+					this.resolveNext = null;
+					this.rejectNext = null;
+					this.startRun().then(
+						() => resolve?.(),
+						(err) => reject?.(err),
+					);
+				}
+			}
+		})();
+	}
+}
+
+/**
+ * Reconcile live `pendingRenames` against the snapshot consumed by a completed sync run.
+ * If the user chained `B -> C` while `A -> B` was syncing (collapsing livePending to `A -> C`),
+ * rewriting `A -> C` to `B -> C` preserves rename tracking for the follow-up sync.
+ */
+export function reconcilePendingRenames(
+	livePending: Map<string, string>,
+	usedSnapshot: ReadonlyMap<string, string>,
+	syncedFiles: Readonly<Record<string, unknown>>,
+): void {
+	for (const [rawFrom, rawSnapTo] of usedSnapshot.entries()) {
+		const fromPath = normalizeVaultRelPath(rawFrom);
+		const snapToPath = normalizeVaultRelPath(rawSnapTo);
+		const rawLiveTo = livePending.get(fromPath) ?? livePending.get(rawFrom);
+		if (rawLiveTo === undefined) continue;
+		const liveToPath = normalizeVaultRelPath(rawLiveTo);
+		const completed = !syncedFiles[fromPath] || Boolean(syncedFiles[snapToPath]);
+		if (!completed) continue;
+		livePending.delete(fromPath);
+		livePending.delete(rawFrom);
+		if (liveToPath !== snapToPath) {
+			livePending.set(snapToPath, liveToPath);
+		}
+	}
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function sanitizeSyncStats(raw: unknown): SyncStats | null {
+	if (!isPlainRecord(raw)) return null;
+	if (!Array.isArray(raw.errors)) return null;
+	const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+	const errors: Array<{ path: string; message: string }> = [];
+	for (const item of raw.errors) {
+		if (!isPlainRecord(item)) continue;
+		if (typeof item.path === "string" && typeof item.message === "string") {
+			errors.push({ path: item.path, message: item.message });
+		}
+	}
+	return {
+		pulled: num(raw.pulled),
+		pushed: num(raw.pushed),
+		moved: num(raw.moved),
+		merged: num(raw.merged),
+		deletedLocal: num(raw.deletedLocal),
+		deletedRemote: num(raw.deletedRemote),
+		conflicts: num(raw.conflicts),
+		skippedTooLarge: num(raw.skippedTooLarge),
+		quotaBlocked: typeof raw.quotaBlocked === "boolean" ? raw.quotaBlocked : undefined,
+		errors,
+		latestSeq: num(raw.latestSeq),
+	};
+}
+
+function sanitizeQuotaInfo(raw: unknown): R2UsageInfo | null {
+	if (!isPlainRecord(raw)) return null;
+	const usedBytes = raw.usedBytes;
+	const freeQuotaBytes = raw.freeQuotaBytes;
+	const usedPercent = raw.usedPercent;
+	const objectCount = raw.objectCount;
+	const checkedAt = raw.checkedAt;
+	if (
+		typeof usedBytes !== "number" ||
+		!Number.isFinite(usedBytes) ||
+		typeof freeQuotaBytes !== "number" ||
+		!Number.isFinite(freeQuotaBytes) ||
+		typeof usedPercent !== "number" ||
+		!Number.isFinite(usedPercent) ||
+		typeof objectCount !== "number" ||
+		!Number.isFinite(objectCount) ||
+		typeof checkedAt !== "number" ||
+		!Number.isFinite(checkedAt)
+	) {
+		return null;
+	}
+	const numOrZero = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+	return {
+		source: raw.source === "cloudflare-api" ? "cloudflare-api" : "d1-estimate",
+		usedBytes,
+		freeQuotaBytes,
+		quotaGb: typeof raw.quotaGb === "number" && Number.isFinite(raw.quotaGb) ? raw.quotaGb : undefined,
+		usedPercent,
+		objectCount,
+		publishedBytes: numOrZero(raw.publishedBytes),
+		uploadedBytes: numOrZero(raw.uploadedBytes),
+		filesBytes: numOrZero(raw.filesBytes),
+		revisionsBytes: numOrZero(raw.revisionsBytes),
+		quotaStopPercent:
+			typeof raw.quotaStopPercent === "number" && Number.isFinite(raw.quotaStopPercent)
+				? raw.quotaStopPercent
+				: undefined,
+		cached: typeof raw.cached === "boolean" ? raw.cached : false,
+		checkedAt,
+		apiError: typeof raw.apiError === "string" ? raw.apiError : undefined,
+	};
+}
+
+export interface HydratedPluginState {
+	settings: CloudSyncSettings;
+	syncState: SyncState;
+	lastSyncAt: number | null;
+	lastStats: SyncStats | null;
+	lastChangeAt: number | null;
+	lastChangeStats: SyncStats | null;
+	lastError: string | null;
+	lastQuota: R2UsageInfo | null;
+	logs: SyncLogEntry[];
+	status: SyncRunSnapshot["status"];
+}
+
+/**
+ * Defensively hydrate persisted `data.json` so corrupted or older-schema fields
+ * cannot crash `onload()` or UI rendering.
+ */
+export function hydratePersistedData(
+	raw: unknown,
+	fallbackDeviceId: () => string = generateDeviceId,
+): HydratedPluginState {
+	const rec = isPlainRecord(raw) ? raw : {};
+	const settings = sanitizeLoadedSettings(rec.settings, fallbackDeviceId);
+
+	const rawSyncState = isPlainRecord(rec.syncState) ? rec.syncState : {};
+	const rawSeq = rawSyncState.lastSeq;
+	const lastSeq =
+		typeof rawSeq === "number" && Number.isInteger(rawSeq) && rawSeq >= 0 ? rawSeq : 0;
+	const syncedFiles: SyncState["syncedFiles"] = {};
+	if (isPlainRecord(rawSyncState.syncedFiles)) {
+		for (const [k, v] of Object.entries(rawSyncState.syncedFiles)) {
+			if (isPlainRecord(v)) {
+				syncedFiles[k] = v as unknown as SyncState["syncedFiles"][string];
+			}
+		}
+	}
+
+	const lastSyncAt =
+		typeof rec.lastSyncAt === "number" && Number.isFinite(rec.lastSyncAt) ? rec.lastSyncAt : null;
+	const lastStats = sanitizeSyncStats(rec.lastStats);
+	const lastChangeAt =
+		typeof rec.lastChangeAt === "number" && Number.isFinite(rec.lastChangeAt)
+			? rec.lastChangeAt
+			: null;
+	const lastChangeStats = sanitizeSyncStats(rec.lastChangeStats);
+	const lastError = typeof rec.lastError === "string" && rec.lastError ? rec.lastError : null;
+	const lastQuota = sanitizeQuotaInfo(rec.lastQuota);
+
+	const logs: SyncLogEntry[] = [];
+	if (Array.isArray(rec.logs)) {
+		for (const entry of rec.logs) {
+			if (!isPlainRecord(entry)) continue;
+			if (typeof entry.time !== "number" || !Number.isFinite(entry.time)) continue;
+			if (typeof entry.message !== "string") continue;
+			const msg = entry.message.trim();
+			if (!msg) continue;
+			const level: SyncLogEntry["level"] =
+				entry.level === "error" || entry.level === "warn" ? entry.level : "info";
+			logs.push({
+				time: entry.time,
+				level,
+				message: msg.length > 500 ? `${msg.slice(0, 499)}…` : msg,
+			});
+		}
+	}
+
+	let status: SyncRunSnapshot["status"] = "idle";
+	if (lastError) {
+		status = "error";
+	} else if (lastStats && lastStats.errors.length > 0) {
+		status = "partial_error";
+	} else if (lastSyncAt) {
+		status = "success";
+	}
+
+	return {
+		settings,
+		syncState: { lastSeq, syncedFiles },
+		lastSyncAt,
+		lastStats,
+		lastChangeAt,
+		lastChangeStats,
+		lastError,
+		lastQuota,
+		logs: logs.slice(-MAX_LOG_ENTRIES),
+		status,
+	};
 }
 
 export default class ObsidianCloudSyncPlugin extends Plugin {
@@ -102,32 +342,40 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 	syncState: SyncState = { ...DEFAULT_SYNC_STATE, syncedFiles: {} };
 
 	private pluginUnloaded = false;
-	private statusBarEl: HTMLElement | null = null;
-	private statusBarIconEl: HTMLElement | null = null;
-	private statusBarTextEl: HTMLElement | null = null;
-	private lastStatusBarIcon = "";
+	private layoutReady = false;
+	private statusBar: StatusBarController | null = null;
+	private transferPill: LargeTransferPillController | null = null;
 	private ribbonEl: HTMLElement | null = null;
 	private syncing = false;
+	private activeSyncPromise: Promise<boolean> | null = null;
 	private testingConnection = false;
 	private checkingUpdate = false;
 	private updatingPlugin = false;
 	private latestUpdateInfo: PluginUpdateReleaseInfo | null = null;
 	private lastUpdateError: string | null = null;
 	private lastUpdateCheckedAt: number | null = null;
+	private reloadTimer: number | null = null;
 	private pendingFollowUp = false;
 	private pendingFollowUpReason: "manual" | "edit" | "realtime" | "auto" | null = null;
 	private pendingFollowUpQuiet = false;
+	private pendingRealtimeSeq = 0;
 	private pendingForcePullPaths = new Map<string, number>();
 	private debounceTimer: number | null = null;
 	private logSaveTimer: number | null = null;
 	private intervalId: number | null = null;
 	private statusListeners = new Set<() => void>();
+	private activeModals = new Set<Modal>();
+	private activeNotices = new Set<Notice>();
+	private massDeleteModal: MassDeleteConfirmModal | null = null;
 	private lastSyncFinishedAt = 0;
+	private lastWakeEventAt = 0;
+	private lastPersistedAt = 0;
 	private writeTracker = new InternalWriteTracker();
 	private pendingRenames = new Map<string, string>();
 	private realtime: RealtimeSyncClient | null = null;
 	private realtimeState: RealtimeState = "disconnected";
 	private lastRealtimeConfigKey = "";
+	private lastInsecureUrlWarned = "";
 	private realtimeRefreshTimer: number | null = null;
 	private realtimeDisconnectLogTimer: number | null = null;
 	private realtimeDisconnectLogged = false;
@@ -135,19 +383,27 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 	private recentRealtimeDisconnects: number[] = [];
 	private lastQuota: R2UsageInfo | null = null;
 	private quotaInFlight: Promise<R2UsageInfo | null> | null = null;
-	private statusBarReminderUntil = 0;
-	private statusBarReminderTimer: number | null = null;
+	private quotaInFlightForced = false;
 	private quotaPolicyTimer: number | null = null;
-	private transferPillEl: HTMLElement | null = null;
-	private transferPillBtnEl: HTMLButtonElement | null = null;
-	private transferPillDirEl: HTMLElement | null = null;
-	private transferPillNameEl: HTMLElement | null = null;
-	private transferPillMetaEl: HTMLElement | null = null;
-	private activeLargeTransfers = new Map<string, ActiveLargeTransfer>();
-	private largeTransferShowTimer: number | null = null;
-	private largeTransferHideTimer: number | null = null;
-	private largeTransferVisible = false;
-	private saveQueue: Promise<void> = Promise.resolve();
+	private cachedIgnoredPathsText: string | null = null;
+	private cachedIgnoredPaths: string[] = [];
+	private allowUnloadSave = false;
+	private readonly saver = new CoalescingSaver(async () => {
+		if (this.pluginUnloaded && !this.allowUnloadSave) return;
+		const payload: PersistedPluginData = {
+			settings: this.settings,
+			syncState: this.syncState,
+			lastSyncAt: this.snapshot.lastSyncAt,
+			lastStats: this.snapshot.lastStats,
+			lastChangeAt: this.snapshot.lastChangeAt,
+			lastChangeStats: this.snapshot.lastChangeStats,
+			lastError: this.snapshot.lastError,
+			lastQuota: this.lastQuota,
+			logs: this.snapshot.logs,
+		};
+		await this.saveData(payload);
+		this.lastPersistedAt = Date.now();
+	});
 
 	private snapshot: SyncRunSnapshot = {
 		status: "idle",
@@ -163,6 +419,8 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 
 	async onload(): Promise<void> {
 		this.pluginUnloaded = false;
+		this.layoutReady = false;
+		this.allowUnloadSave = false;
 		await this.loadPluginData();
 		if (this.pluginUnloaded) return;
 
@@ -170,18 +428,31 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			this.clearPeriodicSyncTimer();
 		});
 
+		this.transferPill = new LargeTransferPillController({
+			getThresholdMB: () => this.settings.largeTransferNoticeMB ?? 0,
+			isUnloaded: () => this.pluginUnloaded,
+			onOpenStatus: () => {
+				new SyncStatusModal(this.app, this).open();
+			},
+		});
+
 		if (!Platform.isMobile) {
-			this.statusBarEl = this.addStatusBarItem();
-			this.statusBarEl.addClass("cloud-sync-status");
-			this.statusBarIconEl = this.statusBarEl.createSpan({ cls: "cloud-sync-status-icon" });
-			this.statusBarTextEl = this.statusBarEl.createSpan({ cls: "cloud-sync-status-text" });
-			this.statusBarEl.onClickEvent(() => {
-				if (this.snapshot.status === "error" || this.snapshot.status === "partial_error") {
-					new SyncStatusModal(this.app, this).open();
-				} else {
-					void this.triggerSync(true);
-				}
-			});
+			const statusBarEl = this.addStatusBarItem();
+			this.statusBar = new StatusBarController(
+				statusBarEl,
+				() => {
+					if (this.snapshot.status === "error" || this.snapshot.status === "partial_error") {
+						new SyncStatusModal(this.app, this).open();
+					} else {
+						void this.triggerSync(true);
+					}
+				},
+				() => {
+					if (!this.pluginUnloaded) {
+						this.refreshStatusBar();
+					}
+				},
+			);
 			this.refreshStatusBar();
 		}
 
@@ -226,7 +497,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			callback: () => {
 				if (!this.isConfigured()) {
 					new Notice(
-						tr("请先配置服务器地址与 Sync token。", "Configure Server URL and Sync token first."),
+						tr("请先配置服务器地址与同步密钥。", "Configure server URL and sync token first."),
 						4000,
 					);
 					return;
@@ -248,9 +519,14 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			},
 		});
 
+		const ignoreOpts = () => ({
+			configDir: this.app.vault.configDir,
+		});
+
 		this.registerEvent(
 			this.app.workspace.on("file-menu", (menu, file) => {
 				if (!(file instanceof TFile) || !this.isConfigured()) return;
+				if (shouldIgnorePath(file.path, this.getIgnoredPaths(), ignoreOpts())) return;
 				menu.addItem((item) => {
 					item.setTitle(tr("查看云端历史版本", "View cloud revision history"))
 						.setIcon("history")
@@ -263,47 +539,48 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 
 		this.addSettingTab(new CloudSyncSettingTab(this.app, this));
 
-		const ignoreOpts = () => ({
-			configDir: this.app.vault.configDir,
-		});
-
 		const scheduleOnEvent = (file: TAbstractFile, eventType: "write" | "delete" = "write") => {
 			if (this.pluginUnloaded || this.settings.autoSyncPaused) return;
+			if (!(file instanceof TFile)) return;
 			if (shouldIgnorePath(file.path, this.getIgnoredPaths(), ignoreOpts())) return;
 			if (this.writeTracker.isInternalFile(file, eventType)) return;
 			this.scheduleDebouncedSync();
 		};
 
-		// Pull remote / AI MCP updates whenever user switches back to the app on mobile or desktop.
-		const triggerFocusSync = () => {
+		// Coalesce focus/visibility/online wake storms and gate behind layoutReady.
+		const handleWakeEvent = (source: "focus" | "visibility" | "online") => {
 			if (
+				!this.layoutReady ||
 				this.pluginUnloaded ||
 				this.settings.autoSyncPaused ||
 				!this.isConfigured()
 			) {
 				return;
 			}
-			this.realtime?.reconnectNow();
+			const now = Date.now();
+			const withinBurst = now - this.lastWakeEventAt < WAKE_EVENT_COALESCE_MS;
+			if (withinBurst && source !== "online") {
+				return;
+			}
+			this.lastWakeEventAt = now;
+			this.realtime?.reconnectNow(source === "online");
 			if (this.syncing) return;
-			if (Date.now() - this.lastSyncFinishedAt < FOCUS_SYNC_COOLDOWN_MS) return;
+			if (now - this.lastSyncFinishedAt < FOCUS_SYNC_COOLDOWN_MS) return;
 			void this.triggerSync(false, "auto");
 		};
-		this.registerDomEvent(window, "focus", triggerFocusSync);
-		this.registerDomEvent(window, "online", () => {
-			if (this.pluginUnloaded) return;
-			this.realtime?.reconnectNow(true);
-			triggerFocusSync();
-		});
-		this.registerDomEvent(activeDocument, "visibilitychange", () => {
-			if (activeDocument.visibilityState === "visible") {
-				triggerFocusSync();
+
+		this.registerDomEvent(window, "focus", () => handleWakeEvent("focus"));
+		this.registerDomEvent(window, "online", () => handleWakeEvent("online"));
+		const mainDoc = this.app.workspace.containerEl?.doc ?? activeDocument;
+		this.registerDomEvent(mainDoc, "visibilitychange", () => {
+			if (mainDoc.visibilityState === "visible") {
+				handleWakeEvent("visibility");
 			}
 		});
 
-		this.restartPeriodicSync();
-
 		this.app.workspace.onLayoutReady(() => {
 			if (this.pluginUnloaded) return;
+			this.layoutReady = true;
 			// Register vault file listeners after layout is ready so startup indexing does not emit create events for every existing file.
 			this.registerEvent(this.app.vault.on("create", (f) => scheduleOnEvent(f, "write")));
 			this.registerEvent(this.app.vault.on("modify", (f) => scheduleOnEvent(f, "write")));
@@ -325,28 +602,39 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 					}
 				}),
 			);
+			this.restartPeriodicSync();
 			this.refreshRealtimeConnection();
 			if (this.settings.syncOnStartup && !this.settings.autoSyncPaused && this.isConfigured()) {
 				void this.triggerSync(false, "auto");
+			} else if (!this.settings.syncOnStartup) {
+				// Prevent immediate post-startup window focus from contradicting syncOnStartup=false.
+				this.lastSyncFinishedAt = Date.now();
 			}
 		});
 	}
 
 	onunload(): void {
-		this.pluginUnloaded = true;
-		if (this.debounceTimer !== null) {
-			window.clearTimeout(this.debounceTimer);
-			this.debounceTimer = null;
-		}
+		const hadPendingLogSave = this.logSaveTimer !== null;
 		if (this.logSaveTimer !== null) {
 			window.clearTimeout(this.logSaveTimer);
 			this.logSaveTimer = null;
 		}
-		this.clearPeriodicSyncTimer();
-		if (this.statusBarReminderTimer !== null) {
-			window.clearTimeout(this.statusBarReminderTimer);
-			this.statusBarReminderTimer = null;
+		if (hadPendingLogSave || this.saver.hasPending()) {
+			this.allowUnloadSave = true;
+			void this.saver.save().catch(() => {});
 		}
+
+		this.pluginUnloaded = true;
+		this.layoutReady = false;
+		if (this.debounceTimer !== null) {
+			window.clearTimeout(this.debounceTimer);
+			this.debounceTimer = null;
+		}
+		if (this.reloadTimer !== null) {
+			window.clearTimeout(this.reloadTimer);
+			this.reloadTimer = null;
+		}
+		this.clearPeriodicSyncTimer();
 		if (this.quotaPolicyTimer !== null) {
 			window.clearTimeout(this.quotaPolicyTimer);
 			this.quotaPolicyTimer = null;
@@ -359,15 +647,49 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			window.clearTimeout(this.realtimeDisconnectLogTimer);
 			this.realtimeDisconnectLogTimer = null;
 		}
-		this.destroyLargeTransferIndicator();
+		this.statusBar?.destroy();
+		this.statusBar = null;
+		this.transferPill?.destroy();
+		this.transferPill = null;
+
+		for (const notice of [...this.activeNotices]) {
+			notice.hide();
+		}
+		this.activeNotices.clear();
+		for (const modal of [...this.activeModals]) {
+			modal.close();
+		}
+		this.activeModals.clear();
+		this.massDeleteModal = null;
+
 		this.pendingFollowUp = false;
 		this.pendingFollowUpReason = null;
 		this.pendingFollowUpQuiet = false;
+		this.pendingRealtimeSeq = 0;
 		this.pendingForcePullPaths.clear();
 		this.realtime?.disconnect();
 		this.realtime = null;
 		this.statusListeners.clear();
 		this.pendingRenames.clear();
+	}
+
+	trackModal(modal: Modal): () => void {
+		this.activeModals.add(modal);
+		return () => {
+			this.activeModals.delete(modal);
+		};
+	}
+
+	private createPersistentNotice(message: string): Notice {
+		const notice = new Notice(message, 0);
+		this.activeNotices.add(notice);
+		return notice;
+	}
+
+	private dismissPersistentNotice(notice: Notice | null): void {
+		if (!notice) return;
+		this.activeNotices.delete(notice);
+		notice.hide();
 	}
 
 	isUnloaded(): boolean {
@@ -402,14 +724,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		};
 	}
 
-	async checkForUpdates(notify = true): Promise<PluginUpdateReleaseInfo | null> {
-		if (this.pluginUnloaded || this.checkingUpdate || this.updatingPlugin) {
-			return this.latestUpdateInfo;
-		}
-		this.checkingUpdate = true;
-		this.lastUpdateError = null;
-		this.notifyStatusListeners();
-
+	private async fetchLatestUpdateRelease(): Promise<PluginUpdateReleaseInfo | null> {
 		const repo = parseGitHubRepoFromUrl(this.manifest.authorUrl);
 		try {
 			const info = await checkForPluginUpdate(this.manifest.version, { repo });
@@ -429,7 +744,29 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 							`Update check: v${info.currentVersion} is up to date`,
 						),
 			);
-			if (notify) {
+			return info;
+		} catch (err) {
+			if (this.pluginUnloaded) return null;
+			const msg = err instanceof Error ? err.message : String(err);
+			this.lastUpdateError = msg;
+			this.lastUpdateCheckedAt = Date.now();
+			this.appendLog("warn", tr(`检查插件更新失败：${msg}`, `Plugin update check failed: ${msg}`));
+			return null;
+		}
+	}
+
+	async checkForUpdates(notify = true): Promise<PluginUpdateReleaseInfo | null> {
+		if (this.pluginUnloaded || this.checkingUpdate || this.updatingPlugin) {
+			return this.latestUpdateInfo;
+		}
+		this.checkingUpdate = true;
+		this.lastUpdateError = null;
+		this.notifyStatusListeners();
+
+		try {
+			const info = await this.fetchLatestUpdateRelease();
+			if (this.pluginUnloaded) return null;
+			if (info && notify) {
 				new Notice(
 					info.hasUpdate
 						? tr(
@@ -442,18 +779,10 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 							),
 					5000,
 				);
+			} else if (!info && notify && this.lastUpdateError) {
+				new Notice(this.lastUpdateError, 7000);
 			}
 			return info;
-		} catch (err) {
-			if (this.pluginUnloaded) return null;
-			const msg = err instanceof Error ? err.message : String(err);
-			this.lastUpdateError = msg;
-			this.lastUpdateCheckedAt = Date.now();
-			this.appendLog("warn", tr(`检查插件更新失败：${msg}`, `Plugin update check failed: ${msg}`));
-			if (notify) {
-				new Notice(msg, 7000);
-			}
-			return null;
 		} finally {
 			this.checkingUpdate = false;
 			if (!this.pluginUnloaded) {
@@ -463,7 +792,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 	}
 
 	async installLatestUpdate(): Promise<boolean> {
-		if (this.pluginUnloaded || this.updatingPlugin) return false;
+		if (this.pluginUnloaded || this.updatingPlugin || this.checkingUpdate) return false;
 		if (this.syncing) {
 			new Notice(
 				tr("请等待当前同步完成后再更新插件。", "Please wait for the current sync to finish before updating."),
@@ -472,38 +801,42 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			return false;
 		}
 
-		let release = this.latestUpdateInfo;
-		if (!release) {
-			release = await this.checkForUpdates(false);
-		}
-		if (!release || this.pluginUnloaded) {
-			if (this.lastUpdateError) {
-				new Notice(this.lastUpdateError, 7000);
-			}
-			return false;
-		}
-		if (this.syncing) {
-			new Notice(
-				tr("请等待当前同步完成后再更新插件。", "Please wait for the current sync to finish before updating."),
-				4000,
-			);
-			return false;
-		}
-
+		// Lock before any await so concurrent update clicks or background syncs cannot race in.
 		this.updatingPlugin = true;
 		this.lastUpdateError = null;
 		this.notifyStatusListeners();
 
 		let reloadPending = false;
-		const progressNotice = new Notice(
-			tr(
-				`正在从 GitHub 下载 v${release.latestVersion}...`,
-				`Downloading v${release.latestVersion} from GitHub...`,
-			),
-			0,
-		);
-
+		let progressNotice: Notice | null = null;
 		try {
+			let release = this.latestUpdateInfo;
+			if (!release) {
+				release = await this.fetchLatestUpdateRelease();
+			}
+			if (!release || this.pluginUnloaded) {
+				if (this.lastUpdateError && !this.pluginUnloaded) {
+					new Notice(this.lastUpdateError, 7000);
+				}
+				return false;
+			}
+			if (!release.hasUpdate) {
+				new Notice(
+					tr(
+						`当前版本 v${release.currentVersion} 已是最新，无需更新。`,
+						`Version v${release.currentVersion} is already up to date.`,
+					),
+					4000,
+				);
+				return false;
+			}
+
+			progressNotice = this.createPersistentNotice(
+				tr(
+					`正在从 GitHub 下载 v${release.latestVersion}...`,
+					`Downloading v${release.latestVersion} from GitHub...`,
+				),
+			);
+
 			const pluginDir =
 				this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
 			const result = await installPluginUpdate(release, {
@@ -512,7 +845,8 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				appVersion: apiVersion,
 				adapter: this.app.vault.adapter,
 			});
-			progressNotice.hide();
+			this.dismissPersistentNotice(progressNotice);
+			progressNotice = null;
 			if (this.pluginUnloaded) return false;
 
 			this.appendLog(
@@ -523,6 +857,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				),
 			);
 			await this.savePluginData();
+			if (this.pluginUnloaded) return false;
 
 			const appWithPlugins = this.app as unknown as {
 				plugins?: {
@@ -543,7 +878,9 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 					),
 					4000,
 				);
-				window.setTimeout(() => {
+				this.reloadTimer = window.setTimeout(() => {
+					this.reloadTimer = null;
+					if (this.pluginUnloaded) return;
 					void (async () => {
 						try {
 							await pluginsMgr.loadManifests?.();
@@ -563,8 +900,8 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 							}
 							new Notice(
 								tr(
-									`已下载 v${result.installedVersion}，自动重载失败，请重启 Obsidian 生效。`,
-									`Downloaded v${result.installedVersion}; auto-reload failed, please restart Obsidian.`,
+									`已下载 v${result.installedVersion}，自动重载失败，请重新启用插件或重启 Obsidian 生效。`,
+									`Downloaded v${result.installedVersion}; auto-reload failed, please re-enable the plugin or restart Obsidian.`,
 								),
 								8000,
 							);
@@ -582,7 +919,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			}
 			return true;
 		} catch (err) {
-			progressNotice.hide();
+			this.dismissPersistentNotice(progressNotice);
 			if (this.pluginUnloaded) return false;
 			const msg = err instanceof Error ? err.message : String(err);
 			this.lastUpdateError = msg;
@@ -648,17 +985,26 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 	}
 
 	clearLogs(): void {
+		if (this.pluginUnloaded) return;
 		this.snapshot.logs = [];
 		void this.savePluginData();
 		this.notifyStatusListeners();
 	}
 
 	async setAutoSyncPaused(paused: boolean): Promise<void> {
-		if (this.pluginUnloaded) return;
+		if (this.pluginUnloaded || this.settings.autoSyncPaused === paused) return;
 		this.settings.autoSyncPaused = paused;
-		if (paused && this.debounceTimer !== null) {
-			window.clearTimeout(this.debounceTimer);
-			this.debounceTimer = null;
+		if (paused) {
+			if (this.debounceTimer !== null) {
+				window.clearTimeout(this.debounceTimer);
+				this.debounceTimer = null;
+			}
+			if (this.pendingFollowUpReason !== "manual") {
+				this.pendingFollowUp = false;
+				this.pendingFollowUpReason = null;
+				this.pendingFollowUpQuiet = false;
+				this.pendingRealtimeSeq = 0;
+			}
 		}
 		this.appendLog(
 			"info",
@@ -672,25 +1018,34 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 	}
 
 	private recordPendingRename(oldPath: string, newPath: string): void {
-		if (!oldPath || !newPath || oldPath === newPath) return;
-		let rootFrom = oldPath;
+		const fromPath = normalizeVaultRelPath(oldPath);
+		const toPath = normalizeVaultRelPath(newPath);
+		if (!fromPath || !toPath || fromPath === toPath) return;
+		let rootFrom = fromPath;
 		for (const [k, v] of this.pendingRenames.entries()) {
-			if (v === oldPath) {
-				rootFrom = k;
+			if (normalizeVaultRelPath(v) === fromPath) {
+				rootFrom = normalizeVaultRelPath(k);
 				this.pendingRenames.delete(k);
 				break;
 			}
 		}
-		if (rootFrom === newPath) {
+		if (rootFrom === toPath) {
 			this.pendingRenames.delete(rootFrom);
 			return;
 		}
-		this.pendingRenames.set(rootFrom, newPath);
+		this.pendingRenames.set(rootFrom, toPath);
 	}
 
-	private queueFollowUpSync(reason: "manual" | "edit" | "realtime", quiet = false): void {
+	private queueFollowUpSync(
+		reason: "manual" | "edit" | "realtime",
+		quiet = false,
+		realtimeSeq = 0,
+	): void {
 		const wasPending = this.pendingFollowUp;
 		this.pendingFollowUp = true;
+		if (realtimeSeq > this.pendingRealtimeSeq) {
+			this.pendingRealtimeSeq = realtimeSeq;
+		}
 		if (!quiet || reason !== "realtime") {
 			this.pendingFollowUpQuiet = false;
 		} else if (!wasPending) {
@@ -739,7 +1094,8 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			window.clearTimeout(this.realtimeRefreshTimer);
 			this.realtimeRefreshTimer = null;
 		}
-		const urlCheck = validateServerUrl(this.settings.serverUrl);
+		const trimmedUrl = this.settings.serverUrl.trim();
+		const urlCheck = validateServerUrl(trimmedUrl);
 		const enabled =
 			this.settings.realtimeSyncEnabled &&
 			!this.settings.autoSyncPaused &&
@@ -761,16 +1117,25 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				this.isConfigured() &&
 				!urlCheck.ok
 			) {
-				this.appendLog(
-					"warn",
-					tr(`已阻止非安全实时连接：${urlCheck.error}`, `Blocked insecure realtime connection: ${urlCheck.error}`),
-				);
+				if (this.lastInsecureUrlWarned !== trimmedUrl) {
+					this.lastInsecureUrlWarned = trimmedUrl;
+					this.appendLog(
+						"warn",
+						tr(
+							`已阻止非安全实时连接：${urlCheck.error}`,
+							`Blocked insecure realtime connection: ${urlCheck.error}`,
+						),
+					);
+				}
+			} else {
+				this.lastInsecureUrlWarned = "";
 			}
 			this.notifyStatusListeners();
 			return;
 		}
+		this.lastInsecureUrlWarned = "";
 
-		const cfgKey = `${this.settings.serverUrl.trim()}|${this.settings.syncToken}|${this.settings.deviceId}`;
+		const cfgKey = `${trimmedUrl}|${this.settings.syncToken}|${this.settings.deviceId}`;
 		if (this.realtime && this.lastRealtimeConfigKey !== cfgKey) {
 			this.clearRealtimeDisconnectLogTimer();
 			this.realtimeDisconnectLogged = false;
@@ -796,6 +1161,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				getLastSeq: () => this.syncState.lastSeq,
 				onRemoteChange: (event) => {
 					if (this.pluginUnloaded || this.settings.autoSyncPaused || !this.isConfigured()) return;
+					if (event.seq > 0 && event.seq <= this.syncState.lastSeq) return;
 					const actionLabel =
 						event.action === "delete"
 							? tr("删除", "deleted")
@@ -805,7 +1171,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 									? tr("恢复版本", "restored")
 									: tr("更新", "updated");
 					if (this.syncing) {
-						this.queueFollowUpSync("realtime");
+						this.queueFollowUpSync("realtime", false, event.seq || 0);
 						return;
 					}
 					this.appendLog(
@@ -844,7 +1210,10 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 							this.realtimeDisconnectLogged = false;
 							this.appendLog(
 								"info",
-								tr("[实时通道] WebSocket 已连接，监听云端变更通知。", "[Realtime] WebSocket connected; listening for cloud changes."),
+								tr(
+									"[实时通道] WebSocket 已连接，监听云端变更通知。",
+									"[Realtime] WebSocket connected; listening for cloud changes.",
+								),
 							);
 						}
 					} else if (state === "disconnected" && prevState === "connected") {
@@ -885,8 +1254,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 						state === "disconnected" &&
 						prevState === "connecting" &&
 						meta?.code !== undefined &&
-						meta.code !== 4001 &&
-						meta.code !== 4002 &&
+						!NON_RETRYING_REALTIME_CODES.has(meta.code) &&
 						!this.realtimeConnectFailureLogged
 					) {
 						this.realtimeConnectFailureLogged = true;
@@ -909,7 +1277,9 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 
 		if (!created && forceReconnect) {
 			this.realtimeConnectFailureLogged = false;
-			this.realtime.reconnectNow(true);
+			// Disconnect + connect cleanly revives a client previously stopped on auth errors (401/403).
+			this.realtime.disconnect();
+			this.realtime.connect();
 		} else {
 			this.realtime.connect();
 		}
@@ -920,22 +1290,35 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			this.settings.serverUrl,
 			this.settings.syncToken,
 			this.settings.deviceId,
+			{ isAborted: () => this.pluginUnloaded },
 		);
 	}
 
 	async listFileRevisions(path: string): Promise<RevisionInfo[]> {
+		if (this.pluginUnloaded) {
+			throw new Error(tr("插件已卸载。", "Plugin is unloaded."));
+		}
 		return this.createApiClient().listRevisions(path);
 	}
 
 	async getRevisionText(path: string, version: number): Promise<string | null> {
+		if (this.pluginUnloaded) {
+			throw new Error(tr("插件已卸载。", "Plugin is unloaded."));
+		}
 		return this.createApiClient().getRevisionText(path, version);
 	}
 
 	async restoreFileRevision(path: string, version: number): Promise<boolean> {
+		if (this.pluginUnloaded) {
+			throw new Error(tr("插件已卸载。", "Plugin is unloaded."));
+		}
 		if (this.syncing || this.updatingPlugin) {
 			throw new Error(
 				this.updatingPlugin
-					? tr("正在更新插件，请稍后再恢复历史版本。", "Plugin update in progress; wait for it to finish before restoring a revision.")
+					? tr(
+							"正在更新插件，请稍后再恢复历史版本。",
+							"Plugin update in progress; wait for it to finish before restoring a revision.",
+						)
 					: tr(
 							"当前正在同步中，请等待同步完成后再恢复历史版本。",
 							"Sync is currently in progress; wait for it to finish before restoring a revision.",
@@ -965,10 +1348,20 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				`Requested cloud revision restore: ${path} -> v${version}`,
 			),
 		);
+
+		// If the server's WS broadcast already kicked off an overlapping sync, await it first
+		// so we don't falsely report incomplete sync.
+		if (this.activeSyncPromise) {
+			await this.activeSyncPromise.catch(() => false);
+			if (this.pluginUnloaded) return false;
+			if (!this.pendingForcePullPaths.has(normalizedPath) && this.syncState.lastSeq >= restoredSeq) {
+				return true;
+			}
+		}
+
 		const ok = await this.triggerSync(false, "edit", {
 			forcePullPaths: new Set([normalizedPath]),
 		});
-		// If an intervening sync already pulled restoredSeq cleanly under pendingForcePullPaths, treat as synced.
 		if (!this.pendingForcePullPaths.has(normalizedPath)) {
 			return ok || this.syncState.lastSeq >= restoredSeq;
 		}
@@ -984,21 +1377,57 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		return threshold > 0 && quota !== null && quota.usedPercent >= threshold;
 	}
 
+	private getActiveQuotaPromise(): Promise<R2UsageInfo | null> | null {
+		return this.quotaInFlight;
+	}
+
+	private showQuotaNotice(quota: R2UsageInfo): void {
+		const src =
+			quota.source === "cloudflare-api" ? tr("官方", "CF metrics") : tr("估算", "estimate");
+		new Notice(
+			tr(
+				`R2 已用 ${formatQuotaBytes(quota.usedBytes)} / ${formatQuotaBytes(quota.freeQuotaBytes)}（${quota.usedPercent.toFixed(1)}% · ${src}）`,
+				`R2 usage: ${formatQuotaBytes(quota.usedBytes)} / ${formatQuotaBytes(quota.freeQuotaBytes)} (${quota.usedPercent.toFixed(1)}% · ${src})`,
+			),
+			5000,
+		);
+	}
+
 	async refreshR2Usage(forceRefresh = false, notify = false): Promise<R2UsageInfo | null> {
 		if (this.pluginUnloaded) return null;
 		if (!this.isConfigured()) {
 			if (notify) {
 				new Notice(
-					tr("请先配置服务器地址与 Sync token。", "Configure Server URL and Sync token first."),
+					tr("请先配置服务器地址与同步密钥。", "Configure server URL and sync token first."),
 					4000,
 				);
 			}
 			return null;
 		}
-		if (this.quotaInFlight) {
-			return this.quotaInFlight;
+		const inFlight = this.quotaInFlight;
+		if (inFlight !== null) {
+			if (!forceRefresh || this.quotaInFlightForced) {
+				const existing = await inFlight;
+				if (notify && existing && !this.pluginUnloaded) {
+					this.showQuotaNotice(existing);
+				}
+				return existing;
+			}
+			// Caller requested forceRefresh while a cached lookup is running; await it then force refresh.
+			await inFlight.catch(() => null);
+			if (this.pluginUnloaded) return null;
+			const nextInFlight = this.getActiveQuotaPromise();
+			if (nextInFlight !== null) {
+				const existing = await nextInFlight;
+				if (notify && existing && !this.pluginUnloaded) {
+					this.showQuotaNotice(existing);
+				}
+				return existing;
+			}
 		}
-		this.quotaInFlight = (async () => {
+
+		this.quotaInFlightForced = forceRefresh;
+		const run = (async () => {
 			try {
 				const quota = await this.createApiClient().getR2Usage(forceRefresh);
 				if (this.pluginUnloaded) return null;
@@ -1006,17 +1435,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				await this.savePluginData();
 				this.notifyStatusListeners();
 				if (notify && !this.pluginUnloaded) {
-					const src =
-						quota.source === "cloudflare-api"
-							? tr("官方", "CF metrics")
-							: tr("估算", "estimate");
-					new Notice(
-						tr(
-							`R2 已用 ${formatQuotaBytes(quota.usedBytes)} / ${formatQuotaBytes(quota.freeQuotaBytes)}（${quota.usedPercent.toFixed(1)}% · ${src}）`,
-							`R2 usage: ${formatQuotaBytes(quota.usedBytes)} / ${formatQuotaBytes(quota.freeQuotaBytes)} (${quota.usedPercent.toFixed(1)}% · ${src})`,
-						),
-						5000,
-					);
+					this.showQuotaNotice(quota);
 				}
 				return quota;
 			} catch (err) {
@@ -1029,9 +1448,11 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				return null;
 			} finally {
 				this.quotaInFlight = null;
+				this.quotaInFlightForced = false;
 			}
 		})();
-		return this.quotaInFlight;
+		this.quotaInFlight = run;
+		return run;
 	}
 
 	async maybeRefreshQuotaOnSettingsOpen(): Promise<void> {
@@ -1043,12 +1464,19 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 
 	syncQuotaPolicyToServer(): void {
 		if (this.pluginUnloaded || !this.isConfigured()) return;
+		if (!validateServerUrl(this.settings.serverUrl).ok) return;
 		if (this.quotaPolicyTimer !== null) {
 			window.clearTimeout(this.quotaPolicyTimer);
 		}
 		this.quotaPolicyTimer = window.setTimeout(() => {
 			this.quotaPolicyTimer = null;
-			if (this.pluginUnloaded) return;
+			if (
+				this.pluginUnloaded ||
+				!this.isConfigured() ||
+				!validateServerUrl(this.settings.serverUrl).ok
+			) {
+				return;
+			}
 			const quotaStopPercent = this.settings.quotaStopPercent;
 			const rawQuotaGb = this.settings.quotaGb;
 			const quotaGb = rawQuotaGb > 0 && rawQuotaGb < 0.1 ? 0.1 : rawQuotaGb;
@@ -1087,338 +1515,32 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		}
 	}
 
-	private flashStatusBarQuotaReminder(): void {
-		if (this.pluginUnloaded || !this.statusBarEl || !this.lastQuota) return;
-		this.statusBarReminderUntil = Date.now() + 8000;
-		if (this.statusBarReminderTimer !== null) {
-			window.clearTimeout(this.statusBarReminderTimer);
-		}
-		this.statusBarReminderTimer = window.setTimeout(() => {
-			this.statusBarReminderTimer = null;
-			this.statusBarReminderUntil = 0;
-			if (!this.pluginUnloaded) {
-				this.refreshStatusBar();
-			}
-		}, 8200);
-	}
-
-	private setStatusBarIcon(name: string, spinning = false): void {
-		if (!this.statusBarIconEl) return;
-		if (this.lastStatusBarIcon !== name) {
-			this.statusBarIconEl.empty();
-			setIcon(this.statusBarIconEl, name);
-			this.lastStatusBarIcon = name;
-		}
-		this.statusBarIconEl.toggleClass("is-spinning", spinning);
-	}
-
 	refreshStatusBar(): void {
-		if (this.pluginUnloaded || !this.statusBarEl || !this.statusBarIconEl || !this.statusBarTextEl) return;
-		const snap = this.snapshot;
-		const trackedCount = Object.keys(this.syncState.syncedFiles).length;
-
-		if (snap.status === "syncing") {
-			this.setStatusBarIcon("refresh-cw", true);
-			this.statusBarTextEl.setText(tr("同步中...", "Syncing..."));
-
-			const phaseText = formatPhaseLabel(snap.phase);
-			const countText = snap.total > 0 ? ` (${snap.current}/${snap.total})` : "";
-			const chunkText = snap.chunkTotal
-				? tr(
-						` · 分片 ${snap.chunkCurrent ?? 0}/${snap.chunkTotal}`,
-						` · chunk ${snap.chunkCurrent ?? 0}/${snap.chunkTotal}`,
-					)
-				: "";
-			this.statusBarEl.setAttribute(
-				"aria-label",
-				tr(`正在${phaseText}${countText}${chunkText}`, `${phaseText}${countText}${chunkText}`),
-			);
-			return;
-		}
-
-		if (snap.status === "error" || snap.status === "partial_error") {
-			this.setStatusBarIcon("alert-triangle", false);
-			this.statusBarTextEl.setText(tr("同步异常", "Sync error"));
-			this.statusBarEl.setAttribute(
-				"aria-label",
-				snap.lastError ||
-					tr(
-						`存在 ${snap.lastStats?.errors.length ?? 0} 个文件同步失败，点击查看详情`,
-						`${snap.lastStats?.errors.length ?? 0} file(s) failed to sync; click for details`,
-					),
-			);
-			return;
-		}
-
-		if (this.settings.autoSyncPaused) {
-			this.setStatusBarIcon("pause", false);
-			this.statusBarTextEl.setText(tr("已暂停", "Paused"));
-			this.statusBarEl.setAttribute(
-				"aria-label",
-				tr(
-					`自动同步已暂停 | 已追踪 ${trackedCount} 个文件（点击立即手动同步）`,
-					`Auto-sync paused | ${trackedCount} tracked files (click to sync now)`,
-				),
-			);
-			return;
-		}
-
-		if (this.isQuotaLimitReached(this.lastQuota) && this.lastQuota) {
-			this.setStatusBarIcon("alert-triangle", false);
-			this.statusBarTextEl.setText(
-				tr(
-					`R2 额度上限 (${this.lastQuota.usedPercent.toFixed(0)}%)`,
-					`R2 quota (${this.lastQuota.usedPercent.toFixed(0)}%)`,
-				),
-			);
-			this.statusBarEl.setAttribute(
-				"aria-label",
-				tr(
-					`R2 已用 ${formatQuotaBytes(this.lastQuota.usedBytes)} / ${formatQuotaBytes(this.lastQuota.freeQuotaBytes)}，已达到暂停上限 ${this.settings.quotaStopPercent}%`,
-					`R2 usage ${formatQuotaBytes(this.lastQuota.usedBytes)} / ${formatQuotaBytes(this.lastQuota.freeQuotaBytes)}, reached ${this.settings.quotaStopPercent}% limit`,
-				),
-			);
-			return;
-		}
-
-		if (snap.lastSyncAt) {
-			const s = snap.lastStats;
-			const rtSuffix = this.settings.realtimeSyncEnabled
-				? tr(
-						` | 实时推送: ${this.realtimeState === "connected" ? "已连接" : this.realtimeState === "connecting" ? "连接中" : "未连接"}`,
-						` | Realtime: ${this.realtimeState === "connected" ? "connected" : this.realtimeState === "connecting" ? "connecting" : "disconnected"}`,
-					)
-				: "";
-			const quotaSuffix = this.lastQuota
-				? ` | R2: ${formatQuotaBytes(this.lastQuota.usedBytes)}/${formatQuotaBytes(this.lastQuota.freeQuotaBytes)} (${this.lastQuota.usedPercent.toFixed(1)}%)`
-				: "";
-			this.setStatusBarIcon("cloud", false);
-			if (Date.now() < this.statusBarReminderUntil && this.lastQuota) {
-				this.statusBarTextEl.setText(
-					tr(
-						`已同步 · R2 ${this.lastQuota.usedPercent.toFixed(1)}%`,
-						`Synced · R2 ${this.lastQuota.usedPercent.toFixed(1)}%`,
-					),
-				);
-			} else {
-				this.statusBarTextEl.setText(
-					tr(`已同步 · ${formatClock(snap.lastSyncAt)}`, `Synced · ${formatClock(snap.lastSyncAt)}`),
-				);
-			}
-			const detail = s
-				? tr(
-						`已追踪 ${trackedCount} 个文件 | 上次同步：拉取 ${s.pulled}，上传 ${s.pushed}，移动 ${s.moved ?? 0}，合并 ${s.merged ?? 0}，删除 ${s.deletedLocal + s.deletedRemote}，跳过大文件 ${s.skippedTooLarge}，游标 seq=${s.latestSeq}${rtSuffix}${quotaSuffix}（点击立即同步）`,
-						`${trackedCount} tracked | Last: pulled ${s.pulled}, pushed ${s.pushed}, moved ${s.moved ?? 0}, merged ${s.merged ?? 0}, deleted ${s.deletedLocal + s.deletedRemote}, skipped ${s.skippedTooLarge}, seq=${s.latestSeq}${rtSuffix}${quotaSuffix} (click to sync)`,
-					)
-				: tr(
-						`已追踪 ${trackedCount} 个文件${rtSuffix}${quotaSuffix}（点击立即同步）`,
-						`${trackedCount} tracked${rtSuffix}${quotaSuffix} (click to sync)`,
-					);
-			this.statusBarEl.setAttribute("aria-label", detail);
-			return;
-		}
-
-		this.setStatusBarIcon("cloud", false);
-		this.statusBarTextEl.setText(tr("云同步", "R2 Sync"));
-		this.statusBarEl.setAttribute("aria-label", tr("点击立即同步", "Click to sync now"));
+		if (this.pluginUnloaded || !this.statusBar) return;
+		this.statusBar.refresh({
+			snapshot: this.snapshot,
+			trackedCount: Object.keys(this.syncState.syncedFiles).length,
+			autoSyncPaused: this.settings.autoSyncPaused,
+			realtimeSyncEnabled: this.settings.realtimeSyncEnabled,
+			realtimeState: this.realtimeState,
+			lastQuota: this.lastQuota,
+			quotaStopPercent: this.settings.quotaStopPercent,
+			quotaLimitReached: this.isQuotaLimitReached(this.lastQuota),
+		});
 	}
 
-	private ensureTransferPillElement(): boolean {
-		if (
-			this.transferPillEl &&
-			this.transferPillEl.isConnected &&
-			this.transferPillEl.ownerDocument === activeDocument
-		) {
-			return false;
-		}
-		this.transferPillEl?.remove();
-		const pill = activeDocument.body.createDiv({
-			cls: "cloud-sync-transfer-pill",
-			attr: {
-				role: "status",
-				"aria-live": "polite",
-			},
-		});
-		const btn = pill.createEl("button", {
-			cls: "cloud-sync-transfer-pill-btn",
-			attr: {
-				type: "button",
-				"aria-label": tr(
-					"大文件传输中，点击查看同步详情",
-					"Large file transferring, click to view sync status",
-				),
-			},
-		});
-		btn.disabled = true;
-		const iconEl = btn.createSpan({ cls: "cloud-sync-transfer-pill-icon is-spinning" });
-		setIcon(iconEl, "refresh-cw");
-		this.transferPillDirEl = btn.createSpan({ cls: "cloud-sync-transfer-pill-dir" });
-		this.transferPillNameEl = btn.createSpan({ cls: "cloud-sync-transfer-pill-name" });
-		this.transferPillMetaEl = btn.createSpan({ cls: "cloud-sync-transfer-pill-meta" });
-		btn.addEventListener("click", () => {
-			if (!this.pluginUnloaded) {
-				new SyncStatusModal(this.app, this).open();
-			}
-		});
-		this.transferPillEl = pill;
-		this.transferPillBtnEl = btn;
-		return true;
-	}
-
-	private renderLargeTransferPill(): void {
+	refreshLocaleUI(): void {
 		if (this.pluginUnloaded) return;
-		const firstEntry = this.activeLargeTransfers.values().next().value;
-		if (!firstEntry) {
-			this.hideLargeTransferIndicator();
-			return;
-		}
-		const created = this.ensureTransferPillElement();
-		if (this.largeTransferHideTimer !== null) {
-			window.clearTimeout(this.largeTransferHideTimer);
-			this.largeTransferHideTimer = null;
-		}
-		const parts = formatLargeTransferParts({
-			direction: firstEntry.direction,
-			path: firstEntry.path,
-			sizeBytes: firstEntry.sizeBytes,
-			chunkCurrent: firstEntry.chunkCurrent,
-			chunkTotal: firstEntry.chunkTotal,
-			extraCount: Math.max(0, this.activeLargeTransfers.size - 1),
-		});
-		this.transferPillDirEl?.setText(parts.arrow);
-		this.transferPillNameEl?.setText(parts.name);
-		this.transferPillMetaEl?.setText(parts.meta);
-		if (this.transferPillBtnEl) {
-			this.transferPillBtnEl.disabled = false;
-			this.transferPillBtnEl.setAttribute(
-				"aria-label",
-				tr(
-					`大文件传输中：${parts.name} ${parts.meta}，点击查看同步详情`,
-					`Transferring ${parts.name} ${parts.meta}, click to view sync status`,
-				),
-			);
-		}
-		if (created && this.transferPillEl) {
-			// Force layout reflow so the initial opacity/transform fade-in transition plays smoothly
-			void this.transferPillEl.offsetWidth;
-		}
-		this.transferPillEl?.toggleClass("is-visible", true);
-		this.largeTransferVisible = true;
-	}
-
-	private handleLargeTransferEvent(ev: SyncTransferEvent, manual: boolean): void {
-		if (this.pluginUnloaded || manual) return;
-		const thresholdMB = this.settings.largeTransferNoticeMB ?? 0;
-		const thresholdBytes = thresholdMB > 0 ? Math.round(thresholdMB * 1024 * 1024) : 0;
-		const key = `${ev.direction}:${ev.path}`;
-
-		if (ev.state === "end") {
-			if (!this.activeLargeTransfers.delete(key)) return;
-			if (this.activeLargeTransfers.size > 0) {
-				if (this.largeTransferVisible) {
-					this.renderLargeTransferPill();
-				}
-			} else {
-				this.hideLargeTransferIndicator();
-			}
-			return;
-		}
-
-		if (thresholdBytes <= 0 || ev.sizeBytes < thresholdBytes) {
-			return;
-		}
-
-		const existing = this.activeLargeTransfers.get(key);
-		if (ev.state === "start" || !existing) {
-			this.activeLargeTransfers.set(key, {
-				direction: ev.direction,
-				path: ev.path,
-				sizeBytes: ev.sizeBytes,
-				chunkCurrent: ev.chunkCurrent,
-				chunkTotal: ev.chunkTotal,
-			});
-		} else {
-			existing.chunkCurrent = ev.chunkCurrent;
-			existing.chunkTotal = ev.chunkTotal;
-		}
-
-		if (this.largeTransferVisible) {
-			this.renderLargeTransferPill();
-		} else if (this.largeTransferShowTimer === null) {
-			this.largeTransferShowTimer = window.setTimeout(() => {
-				this.largeTransferShowTimer = null;
-				if (!this.pluginUnloaded && this.activeLargeTransfers.size > 0) {
-					this.renderLargeTransferPill();
-				}
-			}, LARGE_TRANSFER_SHOW_DELAY_MS);
-		}
+		this.ribbonEl?.setAttribute("aria-label", tr("立即同步云端库", "Sync vault with cloud"));
+		this.notifyStatusListeners();
 	}
 
 	refreshLargeTransferThreshold(): void {
-		const thresholdMB = this.settings.largeTransferNoticeMB ?? 0;
-		const thresholdBytes = thresholdMB > 0 ? Math.round(thresholdMB * 1024 * 1024) : 0;
-		if (thresholdBytes <= 0) {
-			this.hideLargeTransferIndicator();
-			return;
-		}
-		for (const [key, entry] of this.activeLargeTransfers.entries()) {
-			if (entry.sizeBytes < thresholdBytes) {
-				this.activeLargeTransfers.delete(key);
-			}
-		}
-		if (this.activeLargeTransfers.size === 0) {
-			this.hideLargeTransferIndicator();
-		} else if (this.largeTransferVisible) {
-			this.renderLargeTransferPill();
-		}
+		this.transferPill?.refreshThreshold();
 	}
 
 	hideLargeTransferIndicator(): void {
-		this.activeLargeTransfers.clear();
-		if (this.largeTransferShowTimer !== null) {
-			window.clearTimeout(this.largeTransferShowTimer);
-			this.largeTransferShowTimer = null;
-		}
-		this.largeTransferVisible = false;
-		if (this.transferPillBtnEl) {
-			this.transferPillBtnEl.disabled = true;
-		}
-		if (this.transferPillEl) {
-			this.transferPillEl.toggleClass("is-visible", false);
-			if (this.largeTransferHideTimer !== null) {
-				window.clearTimeout(this.largeTransferHideTimer);
-			}
-			this.largeTransferHideTimer = window.setTimeout(() => {
-				this.largeTransferHideTimer = null;
-				if (!this.largeTransferVisible) {
-					this.transferPillEl?.remove();
-					this.transferPillEl = null;
-					this.transferPillBtnEl = null;
-					this.transferPillDirEl = null;
-					this.transferPillNameEl = null;
-					this.transferPillMetaEl = null;
-				}
-			}, LARGE_TRANSFER_HIDE_CLEANUP_MS);
-		}
-	}
-
-	private destroyLargeTransferIndicator(): void {
-		this.activeLargeTransfers.clear();
-		if (this.largeTransferShowTimer !== null) {
-			window.clearTimeout(this.largeTransferShowTimer);
-			this.largeTransferShowTimer = null;
-		}
-		if (this.largeTransferHideTimer !== null) {
-			window.clearTimeout(this.largeTransferHideTimer);
-			this.largeTransferHideTimer = null;
-		}
-		this.largeTransferVisible = false;
-		this.transferPillEl?.remove();
-		this.transferPillEl = null;
-		this.transferPillBtnEl = null;
-		this.transferPillDirEl = null;
-		this.transferPillNameEl = null;
-		this.transferPillMetaEl = null;
+		this.transferPill?.hide();
 	}
 
 	private isConfigured(): boolean {
@@ -1426,54 +1548,33 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 	}
 
 	private getIgnoredPaths(): string[] {
-		return this.settings.ignoredPathsText
+		const text = this.settings.ignoredPathsText;
+		if (this.cachedIgnoredPathsText === text) {
+			return this.cachedIgnoredPaths;
+		}
+		this.cachedIgnoredPathsText = text;
+		this.cachedIgnoredPaths = text
 			.split(/\r?\n/)
 			.map((l) => l.trim())
 			.filter(Boolean);
+		return this.cachedIgnoredPaths;
 	}
 
 	private async loadPluginData(): Promise<void> {
-		const raw = (await this.loadData()) as Partial<PersistedPluginData> | null;
-		this.settings = sanitizeLoadedSettings(raw?.settings, generateDeviceId);
+		const raw = (await this.loadData()) as unknown;
+		const hydrated = hydratePersistedData(raw, generateDeviceId);
+		this.settings = hydrated.settings;
 		setLocale(this.settings.language);
-		const rawSeq = raw?.syncState?.lastSeq;
-		this.syncState = {
-			lastSeq: typeof rawSeq === "number" && Number.isInteger(rawSeq) && rawSeq >= 0 ? rawSeq : 0,
-			syncedFiles: { ...(raw?.syncState?.syncedFiles ?? {}) },
-		};
-		this.snapshot.lastSyncAt = raw?.lastSyncAt ?? null;
-		this.snapshot.lastStats = raw?.lastStats ?? null;
-		this.snapshot.lastChangeAt = raw?.lastChangeAt ?? null;
-		this.snapshot.lastChangeStats = raw?.lastChangeStats ?? null;
-		this.snapshot.lastError = raw?.lastError ?? null;
-		this.lastQuota = raw?.lastQuota ?? null;
-		const rawLogs = (raw as { logs?: unknown } | null | undefined)?.logs;
-		if (Array.isArray(rawLogs)) {
-			const restored: SyncLogEntry[] = [];
-			for (const entry of rawLogs) {
-				if (!entry || typeof entry !== "object") continue;
-				const rec = entry as Partial<SyncLogEntry>;
-				if (typeof rec.time !== "number" || !Number.isFinite(rec.time)) continue;
-				if (typeof rec.message !== "string") continue;
-				const msg = rec.message.trim();
-				if (!msg) continue;
-				const level: SyncLogEntry["level"] =
-					rec.level === "error" || rec.level === "warn" ? rec.level : "info";
-				restored.push({
-					time: rec.time,
-					level,
-					message: msg.length > 500 ? `${msg.slice(0, 499)}…` : msg,
-				});
-			}
-			this.snapshot.logs = restored.slice(-MAX_LOG_ENTRIES);
-		}
-		if (this.snapshot.lastError) {
-			this.snapshot.status = "error";
-		} else if (this.snapshot.lastStats && this.snapshot.lastStats.errors.length > 0) {
-			this.snapshot.status = "partial_error";
-		} else if (this.snapshot.lastSyncAt) {
-			this.snapshot.status = "success";
-		}
+		this.syncState = hydrated.syncState;
+		this.snapshot.lastSyncAt = hydrated.lastSyncAt;
+		this.snapshot.lastStats = hydrated.lastStats;
+		this.snapshot.lastChangeAt = hydrated.lastChangeAt;
+		this.snapshot.lastChangeStats = hydrated.lastChangeStats;
+		this.snapshot.lastError = hydrated.lastError;
+		this.snapshot.logs = hydrated.logs;
+		this.snapshot.status = hydrated.status;
+		this.lastQuota = hydrated.lastQuota;
+		this.lastPersistedAt = hydrated.lastSyncAt ?? 0;
 	}
 
 	async savePluginData(): Promise<void> {
@@ -1482,29 +1583,19 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			window.clearTimeout(this.logSaveTimer);
 			this.logSaveTimer = null;
 		}
-		const run = async () => {
-			if (this.pluginUnloaded) return;
-			const payload: PersistedPluginData = {
-				settings: this.settings,
-				syncState: this.syncState,
-				lastSyncAt: this.snapshot.lastSyncAt,
-				lastStats: this.snapshot.lastStats,
-				lastChangeAt: this.snapshot.lastChangeAt,
-				lastChangeStats: this.snapshot.lastChangeStats,
-				lastError: this.snapshot.lastError,
-				lastQuota: this.lastQuota,
-				logs: this.snapshot.logs,
-			};
-			await this.saveData(payload);
-		};
-		const queued = this.saveQueue.then(run, run);
-		this.saveQueue = queued.catch(() => {});
-		return queued;
+		return this.saver.save();
 	}
 
-	async resetSyncCursor(): Promise<void> {
-		if (this.pluginUnloaded) return;
+	async resetSyncCursor(): Promise<boolean> {
+		if (this.pluginUnloaded || this.syncing || this.updatingPlugin) return false;
 		this.syncState = { lastSeq: 0, syncedFiles: {} };
+		this.pendingRenames.clear();
+		this.pendingForcePullPaths.clear();
+		this.pendingFollowUp = false;
+		this.pendingFollowUpReason = null;
+		this.pendingFollowUpQuiet = false;
+		this.pendingRealtimeSeq = 0;
+		this.snapshot.lastSyncAt = null;
 		this.snapshot.lastError = null;
 		this.snapshot.lastStats = null;
 		this.snapshot.lastChangeAt = null;
@@ -1512,10 +1603,15 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		this.snapshot.status = "idle";
 		this.appendLog(
 			"info",
-			tr("已重置本地同步游标，下次同步将全量比对。", "Local sync cursor reset; next sync will reconcile all files."),
+			tr(
+				"已重置本地同步游标，下次同步将全量比对。",
+				"Local sync cursor reset; next sync will reconcile all files.",
+			),
 		);
 		await this.savePluginData();
+		if (this.pluginUnloaded) return false;
 		this.notifyStatusListeners();
+		return true;
 	}
 
 	private clearPeriodicSyncTimer(): void {
@@ -1527,11 +1623,16 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 
 	restartPeriodicSync(): void {
 		this.clearPeriodicSyncTimer();
-		if (this.pluginUnloaded || this.settings.autoSyncPaused) return;
+		if (this.pluginUnloaded || !this.layoutReady || this.settings.autoSyncPaused) return;
 		const minutes = this.settings.autoSyncIntervalMinutes;
 		if (minutes > 0) {
 			this.intervalId = window.setInterval(() => {
-				if (!this.pluginUnloaded && !this.settings.autoSyncPaused && this.isConfigured()) {
+				if (
+					!this.pluginUnloaded &&
+					this.layoutReady &&
+					!this.settings.autoSyncPaused &&
+					this.isConfigured()
+				) {
 					void this.triggerSync(false, "auto");
 				}
 			}, minutes * 60 * 1000);
@@ -1539,7 +1640,9 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 	}
 
 	private scheduleDebouncedSync(): void {
-		if (this.pluginUnloaded || this.settings.autoSyncPaused || !this.isConfigured()) return;
+		if (this.pluginUnloaded || !this.layoutReady || this.settings.autoSyncPaused || !this.isConfigured()) {
+			return;
+		}
 		const delaySec = this.settings.syncOnEditDebounceSeconds;
 		if (delaySec <= 0) return;
 
@@ -1548,17 +1651,17 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		}
 		this.debounceTimer = window.setTimeout(() => {
 			this.debounceTimer = null;
-			if (!this.pluginUnloaded && !this.settings.autoSyncPaused) {
+			if (!this.pluginUnloaded && this.layoutReady && !this.settings.autoSyncPaused) {
 				void this.triggerSync(false, "edit");
 			}
 		}, delaySec * 1000);
 	}
 
 	async testConnection(): Promise<void> {
-		if (this.pluginUnloaded) return;
+		if (this.pluginUnloaded || this.updatingPlugin) return;
 		if (!this.isConfigured()) {
 			new Notice(
-				tr("请先填写服务器地址和 Sync token。", "Enter Server URL and Sync token first."),
+				tr("请先填写服务器地址与同步密钥。", "Enter server URL and sync token first."),
 				4000,
 			);
 			return;
@@ -1567,19 +1670,27 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 
 		this.testingConnection = true;
 		this.notifyStatusListeners();
-		const checkingNotice = new Notice(tr("正在测试连接云端服务...", "Testing cloud connection..."), 0);
+		const checkingNotice = this.createPersistentNotice(
+			tr("正在测试连接云端服务...", "Testing cloud connection..."),
+		);
 
 		try {
 			const client = this.createApiClient();
 			const res = await client.checkStatus();
-			checkingNotice.hide();
+			this.dismissPersistentNotice(checkingNotice);
 			if (this.pluginUnloaded) return;
 			this.appendLog(
 				"info",
-				tr(`连接测试成功（云端最新游标 seq=${res.latestSeq}）`, `Connection test succeeded (server seq=${res.latestSeq})`),
+				tr(
+					`连接测试成功（云端最新游标 seq=${res.latestSeq}）`,
+					`Connection test succeeded (server seq=${res.latestSeq})`,
+				),
 			);
 			new Notice(
-				tr(`连接成功！云端最新游标 seq=${res.latestSeq}`, `Connected! Latest server cursor seq=${res.latestSeq}`),
+				tr(
+					`连接成功（云端最新游标 seq=${res.latestSeq}）。`,
+					`Connected (latest server cursor seq=${res.latestSeq}).`,
+				),
 				5000,
 			);
 			void this.refreshR2Usage(false, false);
@@ -1587,7 +1698,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				this.refreshRealtimeConnection(true);
 			}
 		} catch (err) {
-			checkingNotice.hide();
+			this.dismissPersistentNotice(checkingNotice);
 			if (this.pluginUnloaded) return;
 			const msg = err instanceof Error ? err.message : String(err);
 			this.appendLog("error", tr(`连接测试失败：${msg}`, `Connection test failed: ${msg}`));
@@ -1620,8 +1731,8 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			if (manual) {
 				new Notice(
 					tr(
-						"请先在 Cloudflare R2 Sync 设置页填写服务器地址与 Sync token。",
-						"Configure Server URL and Sync token in Cloudflare R2 Sync settings first.",
+						"请先在 Cloudflare R2 Sync 设置页填写服务器地址与同步密钥。",
+						"Configure server URL and sync token in Cloudflare R2 Sync settings first.",
 					),
 					5000,
 				);
@@ -1647,8 +1758,25 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			return false;
 		}
 
+		const runPromise = this.executeSyncRun(manual, reason, options);
+		this.activeSyncPromise = runPromise;
+		try {
+			return await runPromise;
+		} finally {
+			if (this.activeSyncPromise === runPromise) {
+				this.activeSyncPromise = null;
+			}
+		}
+	}
+
+	private async executeSyncRun(
+		manual: boolean,
+		reason: "manual" | "edit" | "realtime" | "auto",
+		options?: { allowMassDelete?: boolean; forcePullPaths?: ReadonlySet<string>; quiet?: boolean },
+	): Promise<boolean> {
 		const startedAt = Date.now();
 		const prevLastSeq = this.syncState.lastSeq;
+		const prevTrackedCount = Object.keys(this.syncState.syncedFiles).length;
 		const prevHadError = Boolean(this.snapshot.lastError);
 		const syncMode: "full" | "pull-only" =
 			!manual &&
@@ -1663,6 +1791,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		this.ribbonEl?.addClass("cloud-sync-spinning");
 		if (manual) {
 			this.snapshot.status = "syncing";
+			this.snapshot.lastError = null;
 			this.appendLog("info", tr("开始手动同步...", "Starting manual sync..."));
 		}
 		this.snapshot.phase = "connecting";
@@ -1671,15 +1800,17 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		this.snapshot.currentPath = undefined;
 		this.snapshot.chunkCurrent = undefined;
 		this.snapshot.chunkTotal = undefined;
-		this.snapshot.lastError = null;
 		if (manual) {
 			this.notifyStatusListeners();
 		}
 
 		const progressNotice = manual
-			? new Notice(tr("正在连接云端同步服务...", "Connecting to cloud sync service..."), 0)
+			? this.createPersistentNotice(
+					tr("正在连接云端同步服务...", "Connecting to cloud sync service..."),
+				)
 			: null;
 		let lastUiUpdateAt = 0;
+		let hadFatalError = false;
 
 		const updateProgress = (ev: SyncProgressEvent) => {
 			if (this.pluginUnloaded) return;
@@ -1695,12 +1826,15 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 
 			const now = Date.now();
 			const hasActiveWork = manual || ev.total > 0 || ev.chunkTotal !== undefined;
+			const isChunkBoundary =
+				ev.chunkTotal !== undefined &&
+				(ev.chunkCurrent === 0 || ev.chunkCurrent === 1 || ev.chunkCurrent === ev.chunkTotal);
 			const shouldUpdateUi =
 				hasActiveWork &&
 				(now - lastUiUpdateAt >= 300 ||
 					ev.phase === "connecting" ||
 					ev.phase === "done" ||
-					ev.chunkTotal !== undefined);
+					isChunkBoundary);
 			if (!shouldUpdateUi) return;
 
 			lastUiUpdateAt = now;
@@ -1709,7 +1843,10 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				const filePart = shortName ? tr(`\n当前：${shortName}`, `\nFile: ${shortName}`) : "";
 				const countPart = ev.total > 0 ? ` (${ev.current}/${ev.total})` : "";
 				const chunkPart = ev.chunkTotal
-					? tr(`\n分片：${ev.chunkCurrent ?? 0}/${ev.chunkTotal}`, `\nChunk: ${ev.chunkCurrent ?? 0}/${ev.chunkTotal}`)
+					? tr(
+							`\n分片：${ev.chunkCurrent ?? 0}/${ev.chunkTotal}`,
+							`\nChunk: ${ev.chunkCurrent ?? 0}/${ev.chunkTotal}`,
+						)
 					: "";
 				progressNotice.setMessage(
 					`${formatPhaseLabel(ev.phase)}${countPart}${filePart}${chunkPart}`,
@@ -1728,7 +1865,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			) {
 				await this.refreshR2Usage(true, false);
 				if (this.pluginUnloaded) {
-					progressNotice?.hide();
+					this.dismissPersistentNotice(progressNotice);
 					return false;
 				}
 				uploadsBlocked = this.isQuotaLimitReached(this.lastQuota);
@@ -1739,13 +1876,14 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				...this.pendingForcePullPaths.keys(),
 				...(options?.forcePullPaths ?? []),
 			]);
+			const usedRenames = new Map(this.pendingRenames);
 			const client = this.createApiClient();
 			const vaultIO = createObsidianVaultIO(this.app.vault, this.writeTracker);
 			const engine = new SyncEngine(vaultIO, client, {
 				deviceId: this.settings.deviceId,
 				ignoredPaths: this.getIgnoredPaths(),
 				configDir: this.app.vault.configDir,
-				pendingRenames: new Map(this.pendingRenames),
+				pendingRenames: usedRenames,
 				allowMassDelete: options?.allowMassDelete,
 				blockUploads: uploadsBlocked,
 				forcePullPaths: effectiveForcePullPaths.size > 0 ? effectiveForcePullPaths : undefined,
@@ -1762,7 +1900,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				},
 				onStatus: updateProgress,
 				onTransfer: (ev) => {
-					this.handleLargeTransferEvent(ev, manual);
+					this.transferPill?.handleEvent(ev, manual);
 				},
 				onLog: (msg, level = "info") => {
 					if (this.pluginUnloaded) return;
@@ -1772,15 +1910,11 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 
 			const { nextState, stats } = await engine.runSync(this.syncState);
 			if (this.pluginUnloaded) {
-				progressNotice?.hide();
+				this.dismissPersistentNotice(progressNotice);
 				return false;
 			}
 			this.syncState = nextState;
-			for (const [fromPath, toPath] of this.pendingRenames.entries()) {
-				if (!nextState.syncedFiles[fromPath] || nextState.syncedFiles[toPath]) {
-					this.pendingRenames.delete(fromPath);
-				}
-			}
+			reconcilePendingRenames(this.pendingRenames, usedRenames, nextState.syncedFiles);
 			const erroredPaths = new Set(stats.errors.map((e) => normalizeVaultRelPath(e.path)));
 			for (const [forcePath, targetSeq] of this.pendingForcePullPaths.entries()) {
 				if (nextState.lastSeq >= targetSeq && !erroredPaths.has(forcePath)) {
@@ -1791,7 +1925,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			if (serverQuotaExceeded || (uploadsBlocked && (stats.deletedRemote > 0 || stats.deletedLocal > 0))) {
 				await this.refreshR2Usage(true, false);
 				if (this.pluginUnloaded) {
-					progressNotice?.hide();
+					this.dismissPersistentNotice(progressNotice);
 					return false;
 				}
 			}
@@ -1821,7 +1955,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			this.snapshot.chunkCurrent = undefined;
 			this.snapshot.chunkTotal = undefined;
 
-			progressNotice?.hide();
+			this.dismissPersistentNotice(progressNotice);
 
 			if (stats.quotaBlocked || serverQuotaExceeded) {
 				const freedEnoughQuota =
@@ -1895,7 +2029,7 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 					: "";
 
 			if (stats.errors.length === 0 && (hasChanges || manual)) {
-				this.flashStatusBarQuotaReminder();
+				this.statusBar?.flashQuotaReminder(this.lastQuota !== null);
 			}
 
 			const quotaNote = this.lastQuota
@@ -1968,12 +2102,16 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				);
 			}
 
-			const skipQuietPersist =
-				Boolean(options?.quiet) &&
-				!hasNotableEvent &&
-				!prevHadError &&
-				nextState.lastSeq === prevLastSeq;
-			if (!skipQuietPersist) {
+			// Avoid rewriting data.json on no-op periodic/quiet background polls (throttle pure lastSyncAt writes to >=15m).
+			const stateChanged =
+				nextState.lastSeq !== prevLastSeq ||
+				Object.keys(nextState.syncedFiles).length !== prevTrackedCount;
+			const isNoopBackground = !manual && !hasNotableEvent && !prevHadError && !stateChanged;
+			const skipPersist =
+				isNoopBackground &&
+				(Boolean(options?.quiet) ||
+					Date.now() - this.lastPersistedAt < NOOP_LAST_SYNC_PERSIST_INTERVAL_MS);
+			if (!skipPersist) {
 				await this.savePluginData();
 				if (this.pluginUnloaded) {
 					return false;
@@ -1983,7 +2121,8 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 			void this.maybeRefreshQuotaAfterSync(hasChanges);
 			return stats.errors.length === 0;
 		} catch (err) {
-			progressNotice?.hide();
+			hadFatalError = true;
+			this.dismissPersistentNotice(progressNotice);
 			if (this.pluginUnloaded) return false;
 			const msg = err instanceof Error ? err.message : String(err);
 			this.snapshot.status = "error";
@@ -1997,12 +2136,23 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				this.pendingFollowUp = false;
 				this.pendingFollowUpReason = null;
 				this.pendingFollowUpQuiet = false;
+				this.pendingRealtimeSeq = 0;
+				if (this.debounceTimer !== null) {
+					window.clearTimeout(this.debounceTimer);
+					this.debounceTimer = null;
+				}
 				this.settings.autoSyncPaused = true;
 				this.restartPeriodicSync();
 				this.refreshRealtimeConnection();
 				await this.savePluginData();
-				if (!this.pluginUnloaded) {
-					new MassDeleteConfirmModal(this.app, this, err).open();
+				if (!this.pluginUnloaded && !this.massDeleteModal) {
+					const modal = new MassDeleteConfirmModal(this.app, this, err, () => {
+						if (this.massDeleteModal === modal) {
+							this.massDeleteModal = null;
+						}
+					});
+					this.massDeleteModal = modal;
+					modal.open();
 				}
 				return false;
 			}
@@ -2022,14 +2172,23 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 				if (this.pendingFollowUp) {
 					const followReason = this.pendingFollowUpReason ?? "edit";
 					const followQuiet = this.pendingFollowUpQuiet;
+					const followRealtimeSeq = this.pendingRealtimeSeq;
 					this.pendingFollowUp = false;
 					this.pendingFollowUpReason = null;
 					this.pendingFollowUpQuiet = false;
-					void this.triggerSync(
-						followReason === "manual",
-						followReason,
-						followQuiet ? { quiet: true } : undefined,
-					);
+					this.pendingRealtimeSeq = 0;
+					const allowedWhilePaused = followReason === "manual" || !this.settings.autoSyncPaused;
+					const staleRealtimeOnly =
+						followReason === "realtime" &&
+						followRealtimeSeq > 0 &&
+						this.syncState.lastSeq >= followRealtimeSeq;
+					if (!hadFatalError && allowedWhilePaused && !staleRealtimeOnly) {
+						void this.triggerSync(
+							followReason === "manual",
+							followReason,
+							followQuiet ? { quiet: true } : undefined,
+						);
+					}
 				}
 			}
 		}

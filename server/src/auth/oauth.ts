@@ -4,13 +4,22 @@ import {
 	type OAuthHelpers,
 } from "@cloudflare/workers-oauth-provider";
 import { html, raw } from "hono/html";
-import { getClientIp, isConfiguredSecretValid, timingSafeEqualStrings } from "./crypto.ts";
-import { checkRateLimit, recordAuthFailure } from "./rate-limit.ts";
+import {
+	getClientIp,
+	isConfiguredSecretValid,
+	normalizeSecret,
+	timingSafeEqualStrings,
+} from "./crypto.ts";
+import { checkRateLimit, consumeRateLimitSlot, recordAuthFailure } from "./rate-limit.ts";
 
 export const SUPPORTED_MCP_SCOPES = ["mcp:read", "mcp:write"] as const;
 
 const AUTHORIZE_MAX_FAILURES = 5;
 const AUTHORIZE_WINDOW_SECONDS = 300;
+const AUTHORIZE_GET_MAX_REQUESTS = 30;
+const AUTHORIZE_GET_WINDOW_SECONDS = 300;
+const CONSENT_COOKIE_PREFIX = "__Host-oauth-consent-";
+const HSTS_HEADER_VALUE = "max-age=31536000; includeSubDomains";
 
 const SCOPE_LABELS: Record<(typeof SUPPORTED_MCP_SCOPES)[number], string> = {
 	"mcp:read": "读取目录、全文搜索、查看笔记与历史版本",
@@ -31,11 +40,29 @@ function generateNonce(): string {
 	return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function applySecurityHeaders(headers: Headers, csp?: string): Headers {
+function isHttpsNonLoopback(request: Request): boolean {
+	try {
+		const url = new URL(request.url);
+		return (
+			url.protocol === "https:" &&
+			url.hostname !== "localhost" &&
+			url.hostname !== "127.0.0.1" &&
+			url.hostname !== "::1" &&
+			url.hostname !== "[::1]"
+		);
+	} catch {
+		return false;
+	}
+}
+
+function applySecurityHeaders(headers: Headers, csp?: string, hsts = false): Headers {
 	headers.set("X-Content-Type-Options", "nosniff");
 	headers.set("Referrer-Policy", "no-referrer");
 	headers.set("X-Frame-Options", "DENY");
 	headers.set("Cache-Control", "no-store");
+	if (hsts) {
+		headers.set("Strict-Transport-Security", HSTS_HEADER_VALUE);
+	}
 	if (csp) {
 		headers.set("Content-Security-Policy", csp);
 	}
@@ -46,6 +73,7 @@ function buildHtmlHeaders(
 	baseHeaders: Headers | undefined,
 	nonce: string,
 	allowScript: boolean,
+	hsts = false,
 ): Headers {
 	const headers = new Headers(baseHeaders);
 	headers.set("Content-Type", "text/html; charset=utf-8");
@@ -53,7 +81,7 @@ function buildHtmlHeaders(
 	const csp = allowScript
 		? `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'`
 		: `default-src 'none'; style-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'`;
-	return applySecurityHeaders(headers, csp);
+	return applySecurityHeaders(headers, csp, hsts);
 }
 
 function getFormString(form: FormData, key: string): string {
@@ -68,7 +96,17 @@ function renderConsentPage({
 	selectedScopes,
 	errorMessage,
 }: ConsentPageInput) {
-	const checkedSet = selectedScopes ? new Set(selectedScopes) : new Set(SUPPORTED_MCP_SCOPES);
+	const requestedSupported = details?.scope?.filter(
+		(s): s is (typeof SUPPORTED_MCP_SCOPES)[number] =>
+			(SUPPORTED_MCP_SCOPES as readonly string[]).includes(s),
+	);
+	const checkedSet = selectedScopes
+		? new Set(selectedScopes)
+		: new Set(
+				requestedSupported && requestedSupported.length > 0
+					? requestedSupported
+					: SUPPORTED_MCP_SCOPES,
+			);
 	return html`<!doctype html>
 		<html lang="zh-CN">
 			<head>
@@ -319,7 +357,7 @@ function renderConsentPage({
 						<input type="hidden" name="handle" value="${handle}" />
 						<input type="hidden" name="decision" id="decision-input" value="approve" />
 						<div class="scopes">
-							<div class="scopes-title">授权权限范围（建议全部勾选以支持读写）：</div>
+							<div class="scopes-title">授权权限范围（按需勾选）：</div>
 							${SUPPORTED_MCP_SCOPES.map(
 								(scope) =>
 									html`<label>
@@ -335,6 +373,9 @@ function renderConsentPage({
 										</span>
 									</label>`,
 							)}
+						</div>
+						<div class="warn" id="empty-scope-warn" hidden>
+							未勾选任何权限：授权后该客户端将无法调用任何 MCP 工具。
 						</div>
 						<div class="field">
 							<label for="admin-password">管理员密码（Worker Secret: ADMIN_PASSWORD）</label>
@@ -389,7 +430,25 @@ function renderConsentPage({
 						var statusText = document.getElementById("submit-status-text");
 						var pwdInput = document.getElementById("admin-password");
 						var pwdToggle = document.getElementById("pwd-toggle");
+						var emptyScopeWarn = document.getElementById("empty-scope-warn");
+						var scopeBoxes = form ? form.querySelectorAll('input[name="scope"]') : [];
 						var submitted = false;
+
+						function updateEmptyScopeWarn() {
+							if (!emptyScopeWarn) return;
+							var anyChecked = false;
+							for (var i = 0; i < scopeBoxes.length; i++) {
+								if (scopeBoxes[i].checked) {
+									anyChecked = true;
+									break;
+								}
+							}
+							emptyScopeWarn.hidden = anyChecked;
+						}
+						for (var i = 0; i < scopeBoxes.length; i++) {
+							scopeBoxes[i].addEventListener("change", updateEmptyScopeWarn);
+						}
+						updateEmptyScopeWarn();
 
 						if (pwdToggle && pwdInput) {
 							pwdToggle.addEventListener("click", function () {
@@ -551,6 +610,7 @@ export async function handleOAuthAuthorize(
 	env: Env,
 	oauth: OAuthHelpers,
 ): Promise<Response> {
+	const hsts = isHttpsNonLoopback(request);
 	if (!isConfiguredSecretValid(env.ADMIN_PASSWORD)) {
 		const nonce = generateNonce();
 		return new Response(
@@ -562,20 +622,42 @@ export async function handleOAuthAuthorize(
 			),
 			{
 				status: 503,
-				headers: buildHtmlHeaders(undefined, nonce, false),
+				headers: buildHtmlHeaders(undefined, nonce, false, hsts),
 			},
 		);
 	}
 
 	try {
 		if (request.method === "GET") {
+			const clientIp = getClientIp(request);
+			const getLimit = await consumeRateLimitSlot(
+				env.OAUTH_KV,
+				"authorize-get",
+				clientIp,
+				AUTHORIZE_GET_MAX_REQUESTS,
+				AUTHORIZE_GET_WINDOW_SECONDS,
+			);
+			if (getLimit.blocked) {
+				const nonce = generateNonce();
+				const headers = buildHtmlHeaders(undefined, nonce, false, hsts);
+				headers.set("Retry-After", String(getLimit.retryAfterSeconds));
+				return new Response(
+					await renderErrorPage(
+						`Too many authorization requests. Retry after ${getLimit.retryAfterSeconds}s.`,
+						nonce,
+						"授权请求过于频繁",
+						"短时间内发起了过多授权页面请求，请稍后再试。",
+					),
+					{ status: 429, headers },
+				);
+			}
 			const authRequest = await oauth.parseAuthRequest(request);
 			const details = await oauth.describeConsent(authRequest);
 			const consent = await oauth.beginConsent(authRequest);
 			const nonce = generateNonce();
 			return new Response(await renderConsentPage({ details, handle: consent.handle, nonce }), {
 				status: 200,
-				headers: buildHtmlHeaders(consent.headers, nonce, true),
+				headers: buildHtmlHeaders(consent.headers, nonce, true, hsts),
 			});
 		}
 
@@ -587,7 +669,7 @@ export async function handleOAuthAuthorize(
 				const nonce = generateNonce();
 				return new Response(await renderErrorPage("Invalid form submission", nonce), {
 					status: 400,
-					headers: buildHtmlHeaders(undefined, nonce, false),
+					headers: buildHtmlHeaders(undefined, nonce, false, hsts),
 				});
 			}
 			const handle = getFormString(form, "handle");
@@ -597,14 +679,25 @@ export async function handleOAuthAuthorize(
 				const nonce = generateNonce();
 				return new Response(await renderErrorPage("Missing consent handle", nonce), {
 					status: 400,
-					headers: buildHtmlHeaders(undefined, nonce, false),
+					headers: buildHtmlHeaders(undefined, nonce, false, hsts),
 				});
 			}
 
 			if (decision !== "approve") {
 				const denied = await oauth.denyConsent(request, handle);
-				applySecurityHeaders(denied.headers);
+				applySecurityHeaders(denied.headers, undefined, hsts);
 				return new Response(null, { status: 302, headers: denied.headers });
+			}
+
+			// Verify that the browser presents a consent binding cookie BEFORE checking ADMIN_PASSWORD
+			// so unauthenticated callers cannot probe ADMIN_PASSWORD with arbitrary fake handles.
+			const cookieHeader = request.headers.get("Cookie") ?? "";
+			if (!cookieHeader.includes(CONSENT_COOKIE_PREFIX)) {
+				const nonce = generateNonce();
+				return new Response(await renderErrorPage("Missing consent session cookie.", nonce), {
+					status: 400,
+					headers: buildHtmlHeaders(undefined, nonce, false, hsts),
+				});
 			}
 
 			const clientIp = getClientIp(request);
@@ -616,7 +709,7 @@ export async function handleOAuthAuthorize(
 			);
 			if (preLimit.blocked) {
 				const nonce = generateNonce();
-				const headers = buildHtmlHeaders(undefined, nonce, false);
+				const headers = buildHtmlHeaders(undefined, nonce, false, hsts);
 				headers.set("Retry-After", String(preLimit.retryAfterSeconds));
 				return new Response(
 					await renderErrorPage(
@@ -638,7 +731,10 @@ export async function handleOAuthAuthorize(
 				);
 
 			// Verify password BEFORE calling oauth.approveConsent() so wrong passwords never consume or mint handles.
-			const validPassword = await timingSafeEqualStrings(password, env.ADMIN_PASSWORD);
+			const validPassword = await timingSafeEqualStrings(
+				password,
+				normalizeSecret(env.ADMIN_PASSWORD),
+			);
 			if (!validPassword) {
 				const rl = await recordAuthFailure(
 					env.OAUTH_KV,
@@ -649,7 +745,7 @@ export async function handleOAuthAuthorize(
 				);
 				if (rl.blocked) {
 					const nonce = generateNonce();
-					const headers = buildHtmlHeaders(undefined, nonce, false);
+					const headers = buildHtmlHeaders(undefined, nonce, false, hsts);
 					headers.set("Retry-After", String(rl.retryAfterSeconds));
 					return new Response(
 						await renderErrorPage(
@@ -672,7 +768,7 @@ export async function handleOAuthAuthorize(
 					}),
 					{
 						status: 401,
-						headers: buildHtmlHeaders(undefined, nonce, true),
+						headers: buildHtmlHeaders(undefined, nonce, true, hsts),
 					},
 				);
 			}
@@ -690,24 +786,28 @@ export async function handleOAuthAuthorize(
 			});
 
 			approved.headers.set("Location", redirectTo);
-			applySecurityHeaders(approved.headers);
+			applySecurityHeaders(approved.headers, undefined, hsts);
 			return new Response(null, { status: 302, headers: approved.headers });
 		}
 
 		return new Response("Method Not Allowed", {
 			status: 405,
-			headers: applySecurityHeaders(new Headers()),
+			headers: applySecurityHeaders(new Headers(), undefined, hsts),
 		});
 	} catch (error) {
 		if (error instanceof AuthorizationError) {
 			if (error.redirectTo) {
-				const headers = applySecurityHeaders(new Headers({ Location: error.redirectTo }));
+				const headers = applySecurityHeaders(
+					new Headers({ Location: error.redirectTo }),
+					undefined,
+					hsts,
+				);
 				return new Response(null, { status: 302, headers });
 			}
 			const nonce = generateNonce();
 			return new Response(await renderErrorPage(error.description, nonce), {
 				status: 400,
-				headers: buildHtmlHeaders(undefined, nonce, false),
+				headers: buildHtmlHeaders(undefined, nonce, false, hsts),
 			});
 		}
 		console.error("OAuth authorize internal error:", error);
@@ -721,7 +821,7 @@ export async function handleOAuthAuthorize(
 			),
 			{
 				status: 500,
-				headers: buildHtmlHeaders(undefined, nonce, false),
+				headers: buildHtmlHeaders(undefined, nonce, false, hsts),
 			},
 		);
 	}

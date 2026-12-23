@@ -4,6 +4,9 @@ interface DiffHunk {
 	replacementLines: string[];
 }
 
+const MAX_TOTAL_LINES = 4000;
+const MAX_DP_CELLS = 250_000;
+
 function toLines(text: string): string[] {
 	return text.length === 0 ? [] : text.split("\n");
 }
@@ -26,10 +29,40 @@ function sameHunk(a: DiffHunk, b: DiffHunk): boolean {
 
 function hunksOverlap(first: DiffHunk, second: DiffHunk): boolean {
 	if (first.baseStart === second.baseStart) return true;
-	return second.baseStart < first.baseEnd;
+	return second.baseStart <= first.baseEnd;
 }
 
-function computeLineHunks(baseLines: string[], targetLines: string[]): DiffHunk[] {
+function countLineEndings(text: string): { crlf: number; lf: number } {
+	let crlf = 0;
+	let lf = 0;
+	for (let i = 0; i < text.length; i++) {
+		if (text.charCodeAt(i) === 10) {
+			if (i > 0 && text.charCodeAt(i - 1) === 13) {
+				crlf++;
+			} else {
+				lf++;
+			}
+		}
+	}
+	return { crlf, lf };
+}
+
+function resolvePreferredEol(base: string, local: string, remote: string): "\r\n" | "\n" {
+	const localCounts = countLineEndings(local);
+	const baseCounts = countLineEndings(base);
+	if (localCounts.crlf + localCounts.lf > 0) {
+		if (localCounts.crlf > localCounts.lf) return "\r\n";
+		if (localCounts.lf > localCounts.crlf) return "\n";
+		return baseCounts.crlf > baseCounts.lf ? "\r\n" : "\n";
+	}
+	if (baseCounts.crlf + baseCounts.lf > 0) {
+		return baseCounts.crlf > baseCounts.lf ? "\r\n" : "\n";
+	}
+	const remoteCounts = countLineEndings(remote);
+	return remoteCounts.crlf > remoteCounts.lf ? "\r\n" : "\n";
+}
+
+function computeLineHunks(baseLines: string[], targetLines: string[]): DiffHunk[] | null {
 	const m = baseLines.length;
 	const n = targetLines.length;
 
@@ -61,6 +94,9 @@ function computeLineHunks(baseLines: string[], targetLines: string[]): DiffHunk[
 	}
 
 	const cols = midN + 1;
+	if ((midM + 1) * cols > MAX_DP_CELLS) {
+		return null;
+	}
 	const dp = new Uint32Array((midM + 1) * cols);
 	for (let i = midM - 1; i >= 0; i--) {
 		const rowOffset = i * cols;
@@ -127,31 +163,46 @@ export function threeWayMerge(
 	local: string,
 	remote: string,
 ): { merged: string; hasConflict: boolean } {
-	const eol = local.includes("\r\n") ? "\r\n" : "\n";
+	const eol = resolvePreferredEol(base, local, remote);
 	const normBase = base.replace(/\r\n/g, "\n");
 	const normLocal = local.replace(/\r\n/g, "\n");
 	const normRemote = remote.replace(/\r\n/g, "\n");
 
 	if (normLocal === normRemote) {
-		return { merged: local, hasConflict: false };
+		if (local === remote) {
+			return { merged: local, hasConflict: false };
+		}
+		// Only line endings differed; prefer base's EOL (or remote's) to prevent EOL ping-pong.
+		const baseCounts = countLineEndings(base);
+		if (baseCounts.crlf + baseCounts.lf > 0) {
+			const baseEol = baseCounts.crlf > baseCounts.lf ? "\r\n" : "\n";
+			return { merged: normRemote.replace(/\n/g, baseEol), hasConflict: false };
+		}
+		return { merged: remote, hasConflict: false };
 	}
 	if (normLocal === normBase) {
 		return { merged: normRemote.replace(/\n/g, eol), hasConflict: false };
 	}
 	if (normRemote === normBase) {
-		return { merged: local, hasConflict: false };
+		return { merged: normLocal.replace(/\n/g, eol), hasConflict: false };
 	}
 
 	const baseLines = toLines(normBase);
 	const localLines = toLines(normLocal);
 	const remoteLines = toLines(normRemote);
 
-	if (baseLines.length + localLines.length + remoteLines.length > 4000) {
+	if (baseLines.length + localLines.length + remoteLines.length > MAX_TOTAL_LINES) {
 		return { merged: "", hasConflict: true };
 	}
 
 	const localHunks = computeLineHunks(baseLines, localLines);
+	if (localHunks === null) {
+		return { merged: "", hasConflict: true };
+	}
 	const remoteHunks = computeLineHunks(baseLines, remoteLines);
+	if (remoteHunks === null) {
+		return { merged: "", hasConflict: true };
+	}
 
 	const outLines: string[] = [];
 	let baseIdx = 0;

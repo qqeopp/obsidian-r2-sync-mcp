@@ -1,5 +1,5 @@
 import { sha256Hex } from "../auth/crypto.ts";
-import type { SyncHub } from "../sync/hub.ts";
+import { SYNC_HUB_NAME, type SyncHub } from "../sync/hub.ts";
 import {
 	ConflictError,
 	type FileRecord,
@@ -7,6 +7,8 @@ import {
 	isAgentsInstructionPath,
 	isImagePath,
 	isMcpProtectedPath,
+	isOfficeContentType,
+	isOfficeDocPath,
 	isPdfPath,
 	isTextNotePath,
 	MAX_ARCHIVE_BYTES,
@@ -21,7 +23,9 @@ import {
 	VaultPathError,
 } from "./types.ts";
 
-const initializedDbs = new WeakSet<D1Database>();
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+const initPromises = new WeakMap<D1Database, Promise<void>>();
 const STREAM_THRESHOLD_BYTES = 5 * 1024 * 1024;
 const STREAM_COPY_MAX_BYTES = 50 * 1024 * 1024;
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/i;
@@ -32,20 +36,38 @@ const REVISION_COALESCE_WINDOW_MS = 10 * 60 * 1000;
 const REVISION_SIGNIFICANT_DELTA_BYTES = 4096;
 const REVISION_SIGNIFICANT_DELTA_RATIO = 0.3;
 const MAX_INDEX_TEXT_BYTES = 512 * 1024;
+const MAX_AGENTS_MD_BYTES = MAX_INDEX_TEXT_BYTES;
 const MAX_SEARCH_SINGLE_FILE_BYTES = 10 * 1024 * 1024;
-const MAX_SEARCH_QUERY_PAGE_ROWS = 20;
+const MAX_SEARCH_QUERY_PAGE_ROWS = 10;
 const MAX_SEARCH_SCAN_BYTES = 10 * 1024 * 1024;
 const MAX_REVISION_PRUNE_CHUNK = 50;
 const MULTIPART_STALE_MS = 24 * 60 * 60 * 1000;
 const MULTIPART_GC_INTERVAL_MS = 10 * 60 * 1000;
 const SEARCH_INDEX_CATCHUP_BATCH = 35;
+const SEARCH_CATCHUP_COOLDOWN_MS = 60_000;
+const MAX_LIST_QUERY_LIMIT = 5005;
 const DEFAULT_R2_QUOTA_GB = 10;
 const MIN_R2_QUOTA_GB = 0.1;
 const MAX_R2_QUOTA_GB = 10000;
 const BYTES_PER_GB = 1000 * 1000 * 1000;
 const R2_USAGE_CACHE_TTL_MS = 60_000;
+const R2_POLICY_CACHE_TTL_MS = 60_000;
 const R2_USAGE_CACHE_MAX_ENTRIES = 16;
 const R2_METRICS_TIMEOUT_MS = 5_000;
+const TRANSIENT_ABORT_ERROR_REGEX =
+	/timeout|timed out|network|fetch failed|50[234]|52[0-9]|53[0-9]|429|temporarily|overload|ECONNRESET|ETIMEDOUT/i;
+const PROTECTED_SQL_CLAUSES = [
+	`lower(path) <> '.obsidian' AND lower(path) NOT LIKE '.obsidian/%' AND lower(path) NOT LIKE '%/.obsidian' AND lower(path) NOT LIKE '%/.obsidian/%'`,
+	`lower(path) <> '.trash' AND lower(path) NOT LIKE '.trash/%' AND lower(path) NOT LIKE '%/.trash' AND lower(path) NOT LIKE '%/.trash/%'`,
+	`lower(path) <> '_versions' AND lower(path) NOT LIKE '\\_versions/%' ESCAPE '\\' AND lower(path) NOT LIKE '%/\\_versions' ESCAPE '\\' AND lower(path) NOT LIKE '%/\\_versions/%' ESCAPE '\\'`,
+] as const;
+
+function protectedSqlFilter(alias?: string): string {
+	if (!alias) return PROTECTED_SQL_CLAUSES.join(" AND ");
+	return PROTECTED_SQL_CLAUSES.map((clause) =>
+		clause.replaceAll("lower(path)", `lower(${alias}.path)`),
+	).join(" AND ");
+}
 
 export function resolveR2QuotaBytes(rawQuotaGb?: string | number): number {
 	const parsed =
@@ -77,46 +99,98 @@ export interface R2UsageReport {
 	apiError?: string;
 }
 
-const r2UsageCache = new Map<string, { expiresAt: number; report: R2UsageReport }>();
+export interface QuotaCheckOptions {
+	accountId?: string;
+	apiToken?: string;
+	quotaGb?: string | number;
+}
+
+const r2UsageCaches = new WeakMap<
+	D1Database,
+	Map<string, { expiresAt: number; report: R2UsageReport }>
+>();
+const r2UsageInFlight = new WeakMap<D1Database, Map<string, Promise<R2UsageReport>>>();
+const r2PolicyCaches = new WeakMap<
+	D1Database,
+	{ expiresAt: number; stopPercent: number; storedQuotaGb: number | null }
+>();
+const lastSearchCatchupClean = new WeakMap<D1Database, { expiresAt: number; cleanSeq: number }>();
 const AGENTS_CACHE_TTL_MS = 60_000;
 const MAX_MATCH_LINE_CHARS = 400;
 const agentsMdCache = new WeakMap<D1Database, { expiresAt: number; content: string | null }>();
 const lastMultipartGcAt = new WeakMap<D1Database, number>();
+
+function getR2UsageCacheMap(
+	db: D1Database,
+): Map<string, { expiresAt: number; report: R2UsageReport }> {
+	let map = r2UsageCaches.get(db);
+	if (!map) {
+		map = new Map();
+		r2UsageCaches.set(db, map);
+	}
+	return map;
+}
+
+function getR2UsageInFlightMap(db: D1Database): Map<string, Promise<R2UsageReport>> {
+	let map = r2UsageInFlight.get(db);
+	if (!map) {
+		map = new Map();
+		r2UsageInFlight.set(db, map);
+	}
+	return map;
+}
 
 function cleanOptionalPrefix(prefix?: string): string {
 	const trimmed = prefix ? prefix.trim().replace(/^[/\\]+|[/\\]+$/g, "") : "";
 	return trimmed ? normalizeVaultPath(trimmed) : "";
 }
 
-function setR2UsageCache(cacheKey: string, expiresAt: number, report: R2UsageReport): void {
-	if (!r2UsageCache.has(cacheKey) && r2UsageCache.size >= R2_USAGE_CACHE_MAX_ENTRIES) {
-		const oldestKey = r2UsageCache.keys().next().value;
+function setR2UsageCache(
+	db: D1Database,
+	cacheKey: string,
+	expiresAt: number,
+	report: R2UsageReport,
+): void {
+	const cache = getR2UsageCacheMap(db);
+	if (!cache.has(cacheKey) && cache.size >= R2_USAGE_CACHE_MAX_ENTRIES) {
+		const oldestKey = cache.keys().next().value;
 		if (oldestKey !== undefined) {
-			r2UsageCache.delete(oldestKey);
+			cache.delete(oldestKey);
 		}
 	}
-	r2UsageCache.set(cacheKey, { expiresAt, report });
+	cache.set(cacheKey, { expiresAt, report });
 }
 
-function adjustR2UsageCache(delta: {
-	filesBytes?: number;
-	revisionsBytes?: number;
-	objectCount?: number;
-}): void {
+function adjustR2UsageCache(
+	db: D1Database,
+	delta: {
+		filesBytes?: number;
+		revisionsBytes?: number;
+		uploadedBytes?: number;
+		objectCount?: number;
+	},
+): void {
 	const filesDelta = delta.filesBytes ?? 0;
 	const revisionsDelta = delta.revisionsBytes ?? 0;
+	const uploadedDelta = delta.uploadedBytes ?? 0;
 	const objectDelta = delta.objectCount ?? 0;
-	if (filesDelta === 0 && revisionsDelta === 0 && objectDelta === 0) return;
+	if (filesDelta === 0 && revisionsDelta === 0 && uploadedDelta === 0 && objectDelta === 0) return;
+
+	const cache = r2UsageCaches.get(db);
+	if (!cache || cache.size === 0) return;
 
 	const now = Date.now();
-	for (const [key, entry] of r2UsageCache.entries()) {
+	for (const [key, entry] of cache.entries()) {
 		if (entry.expiresAt <= now) {
-			r2UsageCache.delete(key);
+			cache.delete(key);
 			continue;
 		}
 		const prev = entry.report;
-		const usedBytes = Math.max(0, prev.usedBytes + filesDelta + revisionsDelta);
-		const publishedBytes = Math.max(0, prev.publishedBytes + filesDelta + revisionsDelta);
+		const publishedDelta = filesDelta + revisionsDelta;
+		const uploadedBytes = Math.max(0, prev.uploadedBytes + uploadedDelta);
+		const actualUploadedDelta = uploadedBytes - prev.uploadedBytes;
+		const publishedBytes = Math.max(0, prev.publishedBytes + publishedDelta);
+		const usedBytes = Math.max(0, prev.usedBytes + publishedDelta + actualUploadedDelta);
 		const filesBytes = Math.max(0, prev.filesBytes + filesDelta);
 		const revisionsBytes = Math.max(0, prev.revisionsBytes + revisionsDelta);
 		const objectCount = Math.max(0, prev.objectCount + objectDelta);
@@ -128,11 +202,22 @@ function adjustR2UsageCache(delta: {
 			...prev,
 			usedBytes,
 			publishedBytes,
+			uploadedBytes,
 			filesBytes,
 			revisionsBytes,
 			objectCount,
 			usedPercent,
 		};
+	}
+}
+
+function advanceSearchCatchupCleanSeq(db: D1Database, prevSeq: number, nextSeq: number): void {
+	const cached = lastSearchCatchupClean.get(db);
+	if (!cached) return;
+	if (cached.cleanSeq === prevSeq) {
+		cached.cleanSeq = nextSeq;
+	} else {
+		lastSearchCatchupClean.delete(db);
 	}
 }
 
@@ -285,7 +370,7 @@ export class VaultService {
 	}): Promise<void> {
 		if (!this.hub) return;
 		try {
-			await this.hub.getByName("default-vault").broadcast({
+			await this.hub.getByName(SYNC_HUB_NAME).broadcast({
 				type: "sync",
 				...event,
 				timestamp: Date.now(),
@@ -296,7 +381,17 @@ export class VaultService {
 	}
 
 	async ensureSchema(): Promise<void> {
-		if (initializedDbs.has(this.db)) return;
+		const existing = initPromises.get(this.db);
+		if (existing) return existing;
+		const promise = this.runEnsureSchema().catch((err) => {
+			initPromises.delete(this.db);
+			throw err;
+		});
+		initPromises.set(this.db, promise);
+		return promise;
+	}
+
+	private async runEnsureSchema(): Promise<void> {
 		await this.db.batch([
 			this.db.prepare(
 				`CREATE TABLE IF NOT EXISTS sync_meta (
@@ -321,6 +416,12 @@ export class VaultService {
 			),
 			this.db.prepare(`CREATE INDEX IF NOT EXISTS idx_files_seq ON files (seq)`),
 			this.db.prepare(`CREATE INDEX IF NOT EXISTS idx_files_deleted ON files (deleted, path)`),
+			this.db.prepare(
+				`CREATE INDEX IF NOT EXISTS idx_files_deleted_updated ON files (deleted, updated_at DESC, path ASC)`,
+			),
+			this.db.prepare(
+				`CREATE INDEX IF NOT EXISTS idx_files_lower_path ON files (deleted, lower(path))`,
+			),
 			this.db.prepare(`CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files (deleted, sha256)`),
 			this.db.prepare(
 				`CREATE TABLE IF NOT EXISTS revisions (
@@ -337,6 +438,9 @@ export class VaultService {
 			),
 			this.db.prepare(
 				`CREATE INDEX IF NOT EXISTS idx_revisions_path ON revisions (path, version DESC)`,
+			),
+			this.db.prepare(
+				`CREATE INDEX IF NOT EXISTS idx_revisions_path_version_id ON revisions (path, version DESC, id DESC)`,
 			),
 			this.db.prepare(`CREATE INDEX IF NOT EXISTS idx_revisions_sha256 ON revisions (sha256)`),
 			this.db.prepare(
@@ -391,7 +495,6 @@ export class VaultService {
 		await addColumnIfMissing(fileColRows, "files", "r2_key", "TEXT");
 		await addColumnIfMissing(indexColRows, "note_search_index", "path_lower", "TEXT");
 		await addColumnIfMissing(indexColRows, "note_search_index", "content_lower", "TEXT");
-		initializedDbs.add(this.db);
 	}
 
 	private async upsertSearchIndex(
@@ -420,6 +523,13 @@ export class VaultService {
 	}
 
 	private async catchUpSearchIndex(budget = SEARCH_INDEX_CATCHUP_BATCH): Promise<number> {
+		const now = Date.now();
+		const cachedClean = lastSearchCatchupClean.get(this.db);
+		const seqBefore = await this.getLatestSeq();
+		if (cachedClean && cachedClean.expiresAt > now && cachedClean.cleanSeq === seqBefore) {
+			return 0;
+		}
+
 		await this.db
 			.prepare(
 				`DELETE FROM note_search_index
@@ -446,9 +556,7 @@ export class VaultService {
 				     OR lower(f.path) LIKE '%.yaml'
 				     OR lower(f.path) LIKE '%.yml'
 				   )
-				   AND lower(f.path) NOT LIKE '.obsidian/%'
-				   AND lower(f.path) NOT LIKE '.trash/%'
-				   AND lower(f.path) NOT LIKE '\\_versions/%' ESCAPE '\\'
+				   AND ${protectedSqlFilter("f")}
 				   AND (i.path IS NULL OR i.version != f.version OR i.path_lower IS NULL OR i.content_lower IS NULL)
 				 ORDER BY f.updated_at DESC
 				 LIMIT ?`,
@@ -462,8 +570,17 @@ export class VaultService {
 				r2_key: string | null;
 			}>();
 
-		const candidates = (pendingRes.results ?? []).filter((f) => shouldIndexText(f.path, f.size));
-		if (candidates.length === 0) return 0;
+		const rawPending = pendingRes.results ?? [];
+		const candidates = rawPending.filter((f) => shouldIndexText(f.path, f.size));
+		if (candidates.length === 0) {
+			if (rawPending.length < budget) {
+				lastSearchCatchupClean.set(this.db, {
+					expiresAt: Date.now() + SEARCH_CATCHUP_COOLDOWN_MS,
+					cleanSeq: seqBefore,
+				});
+			}
+			return 0;
+		}
 
 		const BATCH = 10;
 		let indexed = 0;
@@ -510,6 +627,12 @@ export class VaultService {
 				await this.db.batch(stmts);
 				indexed += stmts.length;
 			}
+		}
+		if (rawPending.length < budget) {
+			lastSearchCatchupClean.set(this.db, {
+				expiresAt: Date.now() + SEARCH_CATCHUP_COOLDOWN_MS,
+				cleanSeq: seqBefore,
+			});
 		}
 		return indexed;
 	}
@@ -606,7 +729,7 @@ export class VaultService {
 		limit?: number;
 	}): Promise<FileRecord[]> {
 		await this.ensureSchema();
-		const safeLimit = Math.max(1, Math.min(options?.limit ?? 1000, 5000));
+		const safeLimit = Math.max(1, Math.min(options?.limit ?? 1000, MAX_LIST_QUERY_LIMIT));
 		const conditions: string[] = [];
 		const bindings: Array<string | number> = [];
 
@@ -615,17 +738,12 @@ export class VaultService {
 		}
 
 		if (options?.excludeProtected) {
-			conditions.push(
-				`lower(path) <> '.obsidian' AND lower(path) NOT LIKE '.obsidian/%'`,
-				`lower(path) <> '.trash' AND lower(path) NOT LIKE '.trash/%'`,
-				`lower(path) <> '_versions' AND lower(path) NOT LIKE '\\_versions/%' ESCAPE '\\'`,
-			);
+			conditions.push(...PROTECTED_SQL_CLAUSES);
 		}
 
 		if (options?.prefix) {
-			const cleanPrefix = options.prefix.trim().replace(/^[/\\]+|[/\\]+$/g, "");
-			if (cleanPrefix) {
-				const normalizedPrefix = normalizeVaultPath(cleanPrefix);
+			const normalizedPrefix = cleanOptionalPrefix(options.prefix);
+			if (normalizedPrefix) {
 				const prefixLike = `${normalizedPrefix.replace(/[%_\\]/g, "\\$&")}/%`;
 				conditions.push(`(path = ? OR path LIKE ? ESCAPE '\\')`);
 				bindings.push(normalizedPrefix, prefixLike);
@@ -661,7 +779,8 @@ export class VaultService {
 			.prepare(sql)
 			.bind(...bindings, safeLimit)
 			.all<FileRecord>();
-		return res.results ?? [];
+		const rows = res.results ?? [];
+		return options?.excludeProtected ? rows.filter((f) => !isMcpProtectedPath(f.path)) : rows;
 	}
 
 	async readFile(rawPath: string): Promise<{ meta: FileRecord; object: R2ObjectBody }> {
@@ -749,9 +868,16 @@ export class VaultService {
 		existing: FileRecord | null;
 		updatedBy: string;
 		r2Key: string;
-	}): Promise<FileRecord> {
+		atomicArchiveReason?: "overwrite" | "delete" | "conflict";
+		uploadedBytesDelta?: number;
+	}): Promise<{ record: FileRecord; archivedAtomically: boolean }> {
 		const nextVersion = input.existing ? input.existing.version + 1 : 1;
 		const now = Date.now();
+		const archiveOld =
+			input.atomicArchiveReason && input.existing && input.existing.deleted === 0
+				? input.existing
+				: null;
+		const archiveOldKey = archiveOld ? resolveFileR2Key(archiveOld) : null;
 
 		const writeStmt =
 			input.existing === null
@@ -797,46 +923,125 @@ export class VaultService {
 							input.existing.deleted,
 						);
 
-		const [writeRes, , fetchRes] = await this.db.batch([
+		const stmts: D1PreparedStatement[] = [
 			writeStmt,
 			this.db.prepare(
 				`UPDATE sync_meta SET value = value + 1 WHERE key = 'last_seq' AND changes() = 1`,
 			),
-			this.db.prepare(`SELECT * FROM files WHERE path = ?`).bind(input.path),
-		]);
+		];
+		if (archiveOld && archiveOldKey && input.atomicArchiveReason) {
+			stmts.push(
+				this.db
+					.prepare(
+						`INSERT INTO revisions (path, version, sha256, size, r2_key, reason, created_at, created_by)
+						 SELECT ?, ?, ?, ?, ?, ?, ?, ?
+						 WHERE changes() = 1`,
+					)
+					.bind(
+						archiveOld.path,
+						archiveOld.version,
+						archiveOld.sha256,
+						archiveOld.size,
+						archiveOldKey,
+						input.atomicArchiveReason,
+						now,
+						input.updatedBy,
+					),
+			);
+		}
+		stmts.push(this.db.prepare(`SELECT * FROM files WHERE path = ?`).bind(input.path));
+
+		const batchRes = await this.db.batch(stmts);
+		const writeRes = batchRes[0];
+		const fetchRes = batchRes[batchRes.length - 1];
 
 		const latest = (fetchRes.results?.[0] as FileRecord | undefined) ?? null;
 		if ((writeRes.meta.changes ?? 0) !== 1 || !latest) {
 			throw new ConflictError(`Concurrent modification detected for ${input.path}`, latest);
 		}
 
+		const archivedAtomically = Boolean(archiveOld && archiveOldKey);
 		const oldActiveBytes = input.existing && input.existing.deleted === 0 ? input.existing.size : 0;
-		const objectDelta = input.existing && input.existing.deleted === 0 ? 0 : 1;
-		adjustR2UsageCache({
+		const objectDelta =
+			(input.existing && input.existing.deleted === 0 ? 0 : 1) + (archivedAtomically ? 1 : 0);
+		adjustR2UsageCache(this.db, {
 			filesBytes: input.size - oldActiveBytes,
+			revisionsBytes: archivedAtomically && archiveOld ? archiveOld.size : 0,
+			uploadedBytes: input.uploadedBytesDelta ?? 0,
 			objectCount: objectDelta,
 		});
-		return latest;
+		return { record: latest, archivedAtomically };
 	}
 
-	private async cleanupOrphanDerivedCaches(path: string, sha256: string): Promise<void> {
-		if (!sha256 || isTextNotePath(path)) return;
+	private async planPreviousObjectDisposition(
+		existing: FileRecord,
+		reason: "overwrite" | "delete" | "conflict",
+		actor: string,
+		nextSize?: number,
+	): Promise<"skip-oversize" | "skip-coalesce" | "atomic-objects" | "legacy"> {
+		if (existing.size > MAX_ARCHIVE_BYTES) {
+			return "skip-oversize";
+		}
+
+		if (reason === "overwrite" && existing.updated_by === actor) {
+			const significantDelta =
+				nextSize !== undefined &&
+				Math.abs(nextSize - existing.size) >=
+					Math.max(
+						REVISION_SIGNIFICANT_DELTA_BYTES,
+						Math.round(existing.size * REVISION_SIGNIFICANT_DELTA_RATIO),
+					);
+			if (!significantDelta) {
+				const latestRev = await this.db
+					.prepare(
+						`SELECT id, version, created_at, created_by FROM revisions WHERE path = ? ORDER BY version DESC, id DESC LIMIT 1`,
+					)
+					.bind(existing.path)
+					.first<{ id: number; version: number; created_at: number; created_by: string }>();
+				if (
+					latestRev &&
+					latestRev.created_by === actor &&
+					Date.now() - latestRev.created_at < REVISION_COALESCE_WINDOW_MS
+				) {
+					return "skip-coalesce";
+				}
+			}
+		}
+
+		return resolveFileR2Key(existing).startsWith("objects/") ? "atomic-objects" : "legacy";
+	}
+
+	private async cleanupOrphanDerivedCaches(
+		path: string,
+		sha256: string,
+		contentType?: string | null,
+	): Promise<void> {
+		if (!sha256) return;
+		const checkPdf =
+			isPdfPath(path) || (contentType?.toLowerCase().startsWith("application/pdf") ?? false);
+		const checkOffice = isOfficeDocPath(path) || isOfficeContentType(contentType);
+		if (!checkPdf && !checkOffice) return;
+
 		const normalizedSha = sha256.toLowerCase();
-		const [activeRef, revRef] = await Promise.all([
-			this.db
-				.prepare(`SELECT 1 FROM files WHERE deleted = 0 AND sha256 = ? LIMIT 1`)
-				.bind(normalizedSha)
-				.first(),
-			this.db
-				.prepare(`SELECT 1 FROM revisions WHERE sha256 = ? LIMIT 1`)
-				.bind(normalizedSha)
-				.first(),
-		]);
-		if (activeRef || revRef) return;
-		await Promise.all([
-			this.bucket.delete(r2PdfCacheKey(normalizedSha)).catch(() => {}),
-			this.bucket.delete(r2DocCacheKey(normalizedSha)).catch(() => {}),
-		]);
+		const refRow = await this.db
+			.prepare(
+				`SELECT (
+					EXISTS(SELECT 1 FROM files WHERE deleted = 0 AND sha256 = ?)
+					OR EXISTS(SELECT 1 FROM revisions WHERE sha256 = ?)
+				) AS has_ref`,
+			)
+			.bind(normalizedSha, normalizedSha)
+			.first<{ has_ref: number }>();
+		if (refRow && refRow.has_ref === 1) return;
+
+		const deletes: Promise<unknown>[] = [];
+		if (checkPdf) {
+			deletes.push(this.bucket.delete(r2PdfCacheKey(normalizedSha)).catch(() => {}));
+		}
+		if (checkOffice) {
+			deletes.push(this.bucket.delete(r2DocCacheKey(normalizedSha)).catch(() => {}));
+		}
+		await Promise.all(deletes);
 	}
 
 	private async pruneOldRevisions(path: string): Promise<void> {
@@ -881,11 +1086,65 @@ export class VaultService {
 		}
 
 		if (prunedCount > 0) {
-			adjustR2UsageCache({ revisionsBytes: -prunedBytes, objectCount: -prunedCount });
+			adjustR2UsageCache(this.db, { revisionsBytes: -prunedBytes, objectCount: -prunedCount });
 		}
-		if (!isTextNotePath(path) && prunedShas.size > 0) {
+		if ((isPdfPath(path) || isOfficeDocPath(path)) && prunedShas.size > 0) {
 			await Promise.all([...prunedShas].map((sha) => this.cleanupOrphanDerivedCaches(path, sha)));
 		}
+	}
+
+	/**
+	 * Prunes revisions older than MAX_REVISION_AGE_MS (90d) on soft-deleted files
+	 * while retaining the single most recent recovery snapshot per deleted path.
+	 * Designed to be invoked periodically by the Worker's scheduled() handler.
+	 */
+	async pruneExpiredDeletedRevisions(batchLimit = 50): Promise<number> {
+		await this.ensureSchema();
+		const safeLimit = Math.max(1, Math.min(batchLimit, MAX_REVISION_PRUNE_CHUNK));
+		const cutoff = Date.now() - MAX_REVISION_AGE_MS;
+		const res = await this.db
+			.prepare(
+				`SELECT id, path, r2_key, sha256, size
+				 FROM (
+				   SELECT r.id, r.path, r.r2_key, r.sha256, r.size, r.created_at,
+				          ROW_NUMBER() OVER (PARTITION BY r.path ORDER BY r.version DESC, r.id DESC) AS rn
+				   FROM revisions r
+				   JOIN files f ON f.path = r.path
+				   WHERE f.deleted = 1
+				 )
+				 WHERE rn > 1 AND created_at < ?
+				 ORDER BY created_at ASC
+				 LIMIT ?`,
+			)
+			.bind(cutoff, safeLimit)
+			.all<{ id: number; path: string; r2_key: string; sha256: string; size: number }>();
+		const rows = res.results ?? [];
+		if (rows.length === 0) return 0;
+
+		const placeholders = rows.map(() => "?").join(", ");
+		await this.db
+			.prepare(`DELETE FROM revisions WHERE id IN (${placeholders})`)
+			.bind(...rows.map((r) => r.id))
+			.run();
+		await this.bucket.delete(rows.map((r) => r.r2_key)).catch((err) => {
+			console.warn("Expired deleted-file revision R2 blob cleanup skipped:", err);
+		});
+
+		let prunedBytes = 0;
+		const derivedCandidates = new Map<string, string>();
+		for (const row of rows) {
+			prunedBytes += row.size;
+			if (isPdfPath(row.path) || isOfficeDocPath(row.path)) {
+				derivedCandidates.set(row.sha256.toLowerCase(), row.path);
+			}
+		}
+		adjustR2UsageCache(this.db, { revisionsBytes: -prunedBytes, objectCount: -rows.length });
+		if (derivedCandidates.size > 0) {
+			await Promise.all(
+				[...derivedCandidates.entries()].map(([sha, p]) => this.cleanupOrphanDerivedCaches(p, sha)),
+			);
+		}
+		return rows.length;
 	}
 
 	private async archivePreviousObject(
@@ -897,7 +1156,11 @@ export class VaultService {
 		const oldKey = resolveFileR2Key(existing);
 		if (existing.size > MAX_ARCHIVE_BYTES) {
 			await this.bucket.delete(oldKey).catch(() => {});
-			await this.cleanupOrphanDerivedCaches(existing.path, existing.sha256).catch(() => {});
+			await this.cleanupOrphanDerivedCaches(
+				existing.path,
+				existing.sha256,
+				existing.content_type,
+			).catch(() => {});
 			return false;
 		}
 
@@ -925,14 +1188,19 @@ export class VaultService {
 					Date.now() - latestRev.created_at < REVISION_COALESCE_WINDOW_MS
 				) {
 					await this.bucket.delete(oldKey).catch(() => {});
-					await this.cleanupOrphanDerivedCaches(existing.path, existing.sha256).catch(() => {});
+					await this.cleanupOrphanDerivedCaches(
+						existing.path,
+						existing.sha256,
+						existing.content_type,
+					).catch(() => {});
 					return false;
 				}
 			}
 		}
 
 		let archiveKey = oldKey;
-		if (!oldKey.startsWith("objects/")) {
+		const isLegacyKey = !oldKey.startsWith("objects/");
+		if (isLegacyKey) {
 			const prevObj = await this.bucket.get(oldKey);
 			if (!prevObj) return false;
 
@@ -948,30 +1216,41 @@ export class VaultService {
 				const bytes = await prevObj.arrayBuffer();
 				await this.bucket.put(archiveKey, bytes, { httpMetadata: prevObj.httpMetadata });
 			}
-			await this.bucket.delete(oldKey).catch(() => {});
 		} else {
 			const head = await this.bucket.head(oldKey);
 			if (!head) return false;
 		}
 
-		await this.db
-			.prepare(
-				`INSERT INTO revisions (path, version, sha256, size, r2_key, reason, created_at, created_by)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.bind(
-				existing.path,
-				existing.version,
-				existing.sha256,
-				existing.size,
-				archiveKey,
-				reason,
-				Date.now(),
-				actor,
-			)
-			.run();
+		try {
+			await this.db
+				.prepare(
+					`INSERT INTO revisions (path, version, sha256, size, r2_key, reason, created_at, created_by)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.bind(
+					existing.path,
+					existing.version,
+					existing.sha256,
+					existing.size,
+					archiveKey,
+					reason,
+					Date.now(),
+					actor,
+				)
+				.run();
+		} catch (err) {
+			if (isLegacyKey) {
+				await this.bucket.delete(archiveKey).catch(() => {});
+			}
+			throw err;
+		}
 
-		adjustR2UsageCache({ revisionsBytes: existing.size, objectCount: 1 });
+		if (isLegacyKey) {
+			// Delete legacy vault/* source only AFTER revision metadata is safely persisted in D1.
+			await this.bucket.delete(oldKey).catch(() => {});
+		}
+
+		adjustR2UsageCache(this.db, { revisionsBytes: existing.size, objectCount: 1 });
 
 		if (!options?.deferPrune) {
 			await this.pruneOldRevisions(existing.path).catch((err) => {
@@ -986,19 +1265,27 @@ export class VaultService {
 		data: ArrayBuffer | Uint8Array | string;
 		contentType?: string;
 		baseVersion?: number;
+		expectedSha256?: string;
 		updatedBy: string;
 		skipNotify?: boolean;
+		quotaCheck?: QuotaCheckOptions;
 	}): Promise<{ meta: FileRecord; unchanged: boolean }> {
 		await this.ensureSchema();
 		const path = normalizeVaultPath(input.path);
+		if (input.expectedSha256 !== undefined && !SHA256_HEX_REGEX.test(input.expectedSha256)) {
+			throw new VaultPathError("Invalid X-Content-Sha256 digest");
+		}
 		const bytes =
 			typeof input.data === "string"
-				? new TextEncoder().encode(input.data)
+				? textEncoder.encode(input.data)
 				: input.data instanceof Uint8Array
 					? input.data
 					: new Uint8Array(input.data);
 		const size = bytes.byteLength;
 		const sha256 = await sha256Hex(bytes);
+		if (input.expectedSha256 !== undefined && sha256 !== input.expectedSha256.toLowerCase()) {
+			throw new VaultPathError(`Content SHA-256 mismatch for ${path}`);
+		}
 		const contentType = sanitizeContentType(input.contentType, path);
 		const existing = await this.getFileMeta(path);
 
@@ -1008,14 +1295,24 @@ export class VaultService {
 			return { meta: existing, unchanged: true };
 		}
 
+		if (input.quotaCheck) {
+			await this.assertWithinR2Quota({ ...input.quotaCheck, incomingBytes: size });
+		}
+
+		const disposition =
+			existing && existing.deleted === 0
+				? await this.planPreviousObjectDisposition(existing, "overwrite", input.updatedBy, size)
+				: null;
+
 		const stagedKey = r2ObjectKey();
 		await this.bucket.put(stagedKey, bytes, {
 			httpMetadata: { contentType },
 		});
 
 		let record: FileRecord;
+		let archived = false;
 		try {
-			record = await this.recordFileWrite({
+			const writeOut = await this.recordFileWrite({
 				path,
 				sha256,
 				size,
@@ -1023,36 +1320,55 @@ export class VaultService {
 				existing,
 				updatedBy: input.updatedBy,
 				r2Key: stagedKey,
+				atomicArchiveReason: disposition === "atomic-objects" ? "overwrite" : undefined,
 			});
+			record = writeOut.record;
+			archived = writeOut.archivedAtomically;
 		} catch (err) {
 			await this.bucket.delete(stagedKey).catch(() => {});
 			throw err;
 		}
 
-		const archived =
-			existing && existing.deleted === 0
-				? await this.archivePreviousObject(existing, "overwrite", input.updatedBy, {
-						nextSize: size,
-						deferPrune: true,
-					}).catch((err) => {
-						console.warn("Previous revision archive skipped after write:", err);
-						return false;
-					})
-				: false;
+		if (existing && existing.deleted === 0) {
+			if (disposition === "skip-oversize" || disposition === "skip-coalesce") {
+				await this.bucket.delete(resolveFileR2Key(existing)).catch(() => {});
+				await this.cleanupOrphanDerivedCaches(
+					existing.path,
+					existing.sha256,
+					existing.content_type,
+				).catch(() => {});
+			} else if (disposition === "legacy") {
+				archived = await this.archivePreviousObject(existing, "overwrite", input.updatedBy, {
+					nextSize: size,
+					deferPrune: true,
+				}).catch((err) => {
+					console.warn("Previous revision archive skipped after write:", err);
+					return false;
+				});
+			}
+		}
 
 		if (isAgentsInstructionPath(record.path)) {
 			agentsMdCache.delete(this.db);
 		}
 
 		const sideEffects: Promise<unknown>[] = [
-			shouldIndexText(path, size)
+			(shouldIndexText(path, size)
 				? this.upsertSearchIndex(
 						record.path,
 						record.version,
 						record.updated_at,
-						typeof input.data === "string" ? input.data : new TextDecoder().decode(bytes),
-					).catch((err) => console.warn("Search index upsert skipped:", err))
-				: this.removeFromSearchIndex(path).catch(() => {}),
+						typeof input.data === "string" ? input.data : textDecoder.decode(bytes),
+					)
+				: this.removeFromSearchIndex(path)
+			)
+				.then(() => {
+					advanceSearchCatchupCleanSeq(this.db, record.seq - 1, record.seq);
+				})
+				.catch((err) => {
+					lastSearchCatchupClean.delete(this.db);
+					console.warn("Search index update skipped:", err);
+				}),
 		];
 		if (archived && existing) {
 			sideEffects.push(
@@ -1092,20 +1408,44 @@ export class VaultService {
 		const rows = res.results ?? [];
 		if (rows.length === 0) return 0;
 
-		await Promise.all(
-			rows.map((row) =>
-				this.bucket
-					.resumeMultipartUpload(row.r2_key, row.upload_id)
-					.abort()
-					.catch(() => {}),
-			),
+		const settled = await Promise.all(
+			rows.map(async (row) => {
+				try {
+					await this.bucket.resumeMultipartUpload(row.r2_key, row.upload_id).abort();
+					return { uploadId: row.upload_id, removable: true };
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					// Retain the tracking row on transient R2/network errors so a later GC pass retries abort();
+					// remove it on NoSuchUpload / non-existent upload errors so dead rows do not linger forever.
+					const transient = TRANSIENT_ABORT_ERROR_REGEX.test(msg);
+					if (transient) {
+						console.warn(`Transient error aborting stale multipart upload ${row.upload_id}:`, err);
+					}
+					return { uploadId: row.upload_id, removable: !transient };
+				}
+			}),
 		);
-		const placeholders = rows.map(() => "?").join(", ");
+		const removableIds = settled.filter((s) => s.removable).map((s) => s.uploadId);
+		if (removableIds.length === 0) return 0;
+
+		const placeholders = removableIds.map(() => "?").join(", ");
 		await this.db
 			.prepare(`DELETE FROM multipart_uploads WHERE upload_id IN (${placeholders})`)
-			.bind(...rows.map((r) => r.upload_id))
+			.bind(...removableIds)
 			.run();
-		return rows.length;
+		r2UsageCaches.get(this.db)?.clear();
+		return removableIds.length;
+	}
+
+	async hasPendingMultipartUpload(rawPath: string, uploadId: string): Promise<boolean> {
+		await this.ensureSchema();
+		const path = normalizeVaultPath(rawPath);
+		if (!uploadId) return false;
+		const row = await this.db
+			.prepare(`SELECT 1 FROM multipart_uploads WHERE upload_id = ? AND path = ? LIMIT 1`)
+			.bind(uploadId, path)
+			.first();
+		return Boolean(row);
 	}
 
 	async startMultipartUpload(input: {
@@ -1114,6 +1454,7 @@ export class VaultService {
 		baseVersion?: number;
 		sha256?: string;
 		size?: number;
+		quotaCheck?: QuotaCheckOptions;
 	}): Promise<
 		{ unchanged: true; meta: FileRecord } | { unchanged: false; uploadId: string; partSize: number }
 	> {
@@ -1151,6 +1492,10 @@ export class VaultService {
 			return { unchanged: true, meta: existing };
 		}
 
+		if (input.quotaCheck) {
+			await this.assertWithinR2Quota({ ...input.quotaCheck, incomingBytes: input.size });
+		}
+
 		const contentType = sanitizeContentType(input.contentType, path);
 		const stagedKey = r2ObjectKey();
 		const upload = await this.bucket.createMultipartUpload(stagedKey, {
@@ -1186,7 +1531,7 @@ export class VaultService {
 		path: string;
 		uploadId: string;
 		partNumber: number;
-		data: ArrayBuffer;
+		data: ArrayBuffer | Uint8Array;
 	}): Promise<R2UploadedPart> {
 		await this.ensureSchema();
 		const path = normalizeVaultPath(input.path);
@@ -1207,7 +1552,9 @@ export class VaultService {
 			throw new NotFoundError(`Multipart upload not found for ${path}`);
 		}
 		const upload = this.bucket.resumeMultipartUpload(pending.r2_key, input.uploadId);
-		return upload.uploadPart(input.partNumber, input.data);
+		const uploaded = await upload.uploadPart(input.partNumber, input.data);
+		adjustR2UsageCache(this.db, { uploadedBytes: input.data.byteLength });
+		return uploaded;
 	}
 
 	async completeMultipartUpload(input: {
@@ -1227,9 +1574,27 @@ export class VaultService {
 		if (!SHA256_HEX_REGEX.test(input.sha256)) {
 			throw new VaultPathError("Invalid sha256 digest");
 		}
-		if (!Array.isArray(input.parts) || input.parts.length === 0) {
-			throw new VaultPathError("At least one uploaded part is required");
+		if (!Array.isArray(input.parts) || input.parts.length === 0 || input.parts.length > 10000) {
+			throw new VaultPathError("parts must contain between 1 and 10000 uploaded parts");
 		}
+		const seenPartNumbers = new Set<number>();
+		for (const p of input.parts) {
+			if (
+				!p ||
+				!Number.isInteger(p.partNumber) ||
+				p.partNumber < 1 ||
+				p.partNumber > 10000 ||
+				typeof p.etag !== "string" ||
+				!p.etag
+			) {
+				throw new VaultPathError("Invalid part descriptor in 'parts'");
+			}
+			if (seenPartNumbers.has(p.partNumber)) {
+				throw new VaultPathError(`Duplicate partNumber ${p.partNumber} in 'parts'`);
+			}
+			seenPartNumbers.add(p.partNumber);
+		}
+
 		const sha256 = input.sha256.toLowerCase();
 		const contentType = sanitizeContentType(input.contentType, path);
 		const pending = await this.db
@@ -1249,6 +1614,13 @@ export class VaultService {
 				.run()
 				.catch(() => {});
 
+		// Fail fast before completing & hashing up to 500 MB if start/complete digests already disagree.
+		if (pending.expected_sha256 && sha256 !== pending.expected_sha256) {
+			await upload.abort().catch(() => {});
+			await cleanupUploadRow();
+			throw new VaultPathError(`Uploaded multipart SHA-256 mismatch for ${path}`);
+		}
+
 		const existing = await this.getFileMeta(path);
 		try {
 			this.assertBaseVersion(path, existing, input.baseVersion);
@@ -1261,10 +1633,26 @@ export class VaultService {
 		}
 
 		const sortedParts = [...input.parts].sort((a, b) => a.partNumber - b.partNumber);
-		const completed = await upload.complete(sortedParts);
-		let committed = false;
+		let completed: R2Object;
+		try {
+			completed = await upload.complete(sortedParts);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			if (/NoSuchUpload|not found|does not exist/i.test(msg)) {
+				await cleanupUploadRow();
+				throw new NotFoundError(`Multipart upload not found for ${path}`);
+			}
+			if (/InvalidPart|EntityTooSmall|InvalidArgument|part|etag/i.test(msg)) {
+				throw new VaultPathError(`Failed to complete multipart upload for ${path}: ${msg}`);
+			}
+			throw err;
+		}
 
+		let committed = false;
 		let record: FileRecord;
+		let archived = false;
+		let indexedTextContent: string | null = null;
+		let disposition: "skip-oversize" | "skip-coalesce" | "atomic-objects" | "legacy" | null = null;
 		try {
 			if (pending.expected_size !== null && completed.size !== pending.expected_size) {
 				throw new VaultPathError(
@@ -1279,12 +1667,20 @@ export class VaultService {
 			if (!stagedObj) {
 				throw new NotFoundError(`Staged multipart object missing for ${path}`);
 			}
-			const digestStream = new crypto.DigestStream("SHA-256");
-			await stagedObj.body.pipeTo(digestStream);
-			const digestBuf = await digestStream.digest;
-			const actualSha256 = Array.from(new Uint8Array(digestBuf))
-				.map((b) => b.toString(16).padStart(2, "0"))
-				.join("");
+
+			let actualSha256: string;
+			if (shouldIndexText(path, completed.size)) {
+				const buf = new Uint8Array(await stagedObj.arrayBuffer());
+				actualSha256 = await sha256Hex(buf);
+				indexedTextContent = textDecoder.decode(buf);
+			} else {
+				const digestStream = new crypto.DigestStream("SHA-256");
+				await stagedObj.body.pipeTo(digestStream);
+				const digestBuf = await digestStream.digest;
+				actualSha256 = Array.from(new Uint8Array(digestBuf))
+					.map((b) => b.toString(16).padStart(2, "0"))
+					.join("");
+			}
 			if (
 				actualSha256 !== sha256 ||
 				(pending.expected_sha256 && actualSha256 !== pending.expected_sha256)
@@ -1292,7 +1688,17 @@ export class VaultService {
 				throw new VaultPathError(`Uploaded multipart SHA-256 mismatch for ${path}`);
 			}
 
-			record = await this.recordFileWrite({
+			disposition =
+				existing && existing.deleted === 0
+					? await this.planPreviousObjectDisposition(
+							existing,
+							"overwrite",
+							input.updatedBy,
+							completed.size,
+						)
+					: null;
+
+			const writeOut = await this.recordFileWrite({
 				path,
 				sha256,
 				size: completed.size,
@@ -1300,7 +1706,11 @@ export class VaultService {
 				existing,
 				updatedBy: input.updatedBy,
 				r2Key: pending.r2_key,
+				atomicArchiveReason: disposition === "atomic-objects" ? "overwrite" : undefined,
+				uploadedBytesDelta: -completed.size,
 			});
+			record = writeOut.record;
+			archived = writeOut.archivedAtomically;
 			committed = true;
 		} catch (err) {
 			if (!committed) {
@@ -1312,16 +1722,24 @@ export class VaultService {
 
 		await cleanupUploadRow();
 
-		const archived =
-			existing && existing.deleted === 0
-				? await this.archivePreviousObject(existing, "overwrite", input.updatedBy, {
-						nextSize: completed.size,
-						deferPrune: true,
-					}).catch((err) => {
-						console.warn("Previous revision archive skipped after multipart commit:", err);
-						return false;
-					})
-				: false;
+		if (existing && existing.deleted === 0) {
+			if (disposition === "skip-oversize" || disposition === "skip-coalesce") {
+				await this.bucket.delete(resolveFileR2Key(existing)).catch(() => {});
+				await this.cleanupOrphanDerivedCaches(
+					existing.path,
+					existing.sha256,
+					existing.content_type,
+				).catch(() => {});
+			} else if (disposition === "legacy") {
+				archived = await this.archivePreviousObject(existing, "overwrite", input.updatedBy, {
+					nextSize: completed.size,
+					deferPrune: true,
+				}).catch((err) => {
+					console.warn("Previous revision archive skipped after multipart commit:", err);
+					return false;
+				});
+			}
+		}
 
 		if (isAgentsInstructionPath(record.path)) {
 			agentsMdCache.delete(this.db);
@@ -1334,10 +1752,18 @@ export class VaultService {
 				action: "put",
 				actor: input.updatedBy,
 			}),
+			(indexedTextContent !== null
+				? this.upsertSearchIndex(record.path, record.version, record.updated_at, indexedTextContent)
+				: this.removeFromSearchIndex(path)
+			)
+				.then(() => {
+					advanceSearchCatchupCleanSeq(this.db, record.seq - 1, record.seq);
+				})
+				.catch((err) => {
+					lastSearchCatchupClean.delete(this.db);
+					console.warn("Search index update skipped after multipart commit:", err);
+				}),
 		];
-		if (!shouldIndexText(path, completed.size)) {
-			sideEffects.push(this.removeFromSearchIndex(path).catch(() => {}));
-		}
 		if (archived && existing) {
 			sideEffects.push(
 				this.pruneOldRevisions(existing.path).catch((err) =>
@@ -1423,8 +1849,14 @@ export class VaultService {
 
 		const nextVersion = existing.version + 1;
 		const now = Date.now();
+		const disposition = await this.planPreviousObjectDisposition(
+			existing,
+			"delete",
+			input.updatedBy,
+		);
+		const oldKey = resolveFileR2Key(existing);
 
-		const [delRes, , fetchRes] = await this.db.batch([
+		const stmts: D1PreparedStatement[] = [
 			this.db
 				.prepare(
 					`UPDATE files
@@ -1440,8 +1872,31 @@ export class VaultService {
 			this.db.prepare(
 				`UPDATE sync_meta SET value = value + 1 WHERE key = 'last_seq' AND changes() = 1`,
 			),
-			this.db.prepare(`SELECT * FROM files WHERE path = ?`).bind(path),
-		]);
+		];
+		if (disposition === "atomic-objects") {
+			stmts.push(
+				this.db
+					.prepare(
+						`INSERT INTO revisions (path, version, sha256, size, r2_key, reason, created_at, created_by)
+						 SELECT ?, ?, ?, ?, ?, 'delete', ?, ?
+						 WHERE changes() = 1`,
+					)
+					.bind(
+						existing.path,
+						existing.version,
+						existing.sha256,
+						existing.size,
+						oldKey,
+						now,
+						input.updatedBy,
+					),
+			);
+		}
+		stmts.push(this.db.prepare(`SELECT * FROM files WHERE path = ?`).bind(path));
+
+		const batchRes = await this.db.batch(stmts);
+		const delRes = batchRes[0];
+		const fetchRes = batchRes[batchRes.length - 1];
 
 		const latest = (fetchRes.results?.[0] as FileRecord | undefined) ?? null;
 		if ((delRes.meta.changes ?? 0) !== 1) {
@@ -1451,13 +1906,22 @@ export class VaultService {
 			throw new ConflictError(`Concurrent modification deleting ${path}`, latest);
 		}
 
-		adjustR2UsageCache({ filesBytes: -existing.size, objectCount: -1 });
-		const archived = await this.archivePreviousObject(existing, "delete", input.updatedBy, {
-			deferPrune: true,
-		}).catch((err) => {
-			console.warn("Previous revision archive skipped after delete:", err);
-			return false;
+		let archived = disposition === "atomic-objects";
+		adjustR2UsageCache(this.db, {
+			filesBytes: -existing.size,
+			revisionsBytes: archived ? existing.size : 0,
+			objectCount: archived ? 0 : -1,
 		});
+		if (disposition === "skip-oversize") {
+			await this.bucket.delete(oldKey).catch(() => {});
+		} else if (disposition === "legacy") {
+			archived = await this.archivePreviousObject(existing, "delete", input.updatedBy, {
+				deferPrune: true,
+			}).catch((err) => {
+				console.warn("Previous revision archive skipped after delete:", err);
+				return false;
+			});
+		}
 
 		const updated = latest;
 		if (isAgentsInstructionPath(path)) {
@@ -1470,12 +1934,20 @@ export class VaultService {
 					)
 				: Promise.resolve()
 		).then(() =>
-			this.cleanupOrphanDerivedCaches(existing.path, existing.sha256).catch((err) =>
-				console.warn("Derived cache cleanup skipped:", err),
+			this.cleanupOrphanDerivedCaches(existing.path, existing.sha256, existing.content_type).catch(
+				(err) => console.warn("Derived cache cleanup skipped:", err),
 			),
 		);
 		const sideEffects: Promise<unknown>[] = [
-			this.removeFromSearchIndex(path).catch(() => {}),
+			this.removeFromSearchIndex(path)
+				.then(() => {
+					if (updated) {
+						advanceSearchCatchupCleanSeq(this.db, updated.seq - 1, updated.seq);
+					}
+				})
+				.catch(() => {
+					lastSearchCatchupClean.delete(this.db);
+				}),
 			pruneAndCacheCleanup,
 		];
 		if (updated && !input.skipNotify) {
@@ -1550,6 +2022,7 @@ export class VaultService {
 		expectedFromVersion?: number;
 		overwriteTarget?: boolean;
 		updatedBy: string;
+		quotaCheck?: QuotaCheckOptions;
 	}): Promise<{ from: FileRecord | null; to: FileRecord }> {
 		await this.ensureSchema();
 		const fromPath = normalizeVaultPath(input.fromPath);
@@ -1574,23 +2047,46 @@ export class VaultService {
 		const destExisting = await this.getFileMeta(toPath);
 		this.assertBaseVersion(toPath, destExisting, input.overwriteTarget ? undefined : 0);
 
-		const srcIndexed = shouldIndexText(toPath, srcMeta.size)
-			? await this.db
-					.prepare(`SELECT content FROM note_search_index WHERE path = ? AND version = ?`)
-					.bind(fromPath, srcMeta.version)
-					.first<{ content: string }>()
-					.catch(() => null)
-			: null;
+		// Files > MAX_ARCHIVE_BYTES with immutable objects/* keys are never archived on move,
+		// so reuse srcMeta.r2_key in-place (zero R2 copy, zero extra storage, exempt from 507).
+		const canZeroCopy =
+			srcMeta.size > MAX_ARCHIVE_BYTES && Boolean(srcMeta.r2_key?.startsWith("objects/"));
+		if (!canZeroCopy && input.quotaCheck) {
+			await this.assertWithinR2Quota({ ...input.quotaCheck, incomingBytes: srcMeta.size });
+		}
+
+		const [srcIndexed, destDisposition, srcDisposition] = await Promise.all([
+			shouldIndexText(toPath, srcMeta.size)
+				? this.db
+						.prepare(`SELECT content FROM note_search_index WHERE path = ? AND version = ?`)
+						.bind(fromPath, srcMeta.version)
+						.first<{ content: string }>()
+						.catch(() => null)
+				: Promise.resolve(null),
+			destExisting && destExisting.deleted === 0
+				? this.planPreviousObjectDisposition(
+						destExisting,
+						"overwrite",
+						input.updatedBy,
+						srcMeta.size,
+					)
+				: Promise.resolve(null),
+			canZeroCopy
+				? Promise.resolve(null)
+				: this.planPreviousObjectDisposition(srcMeta, "delete", input.updatedBy),
+		]);
 
 		const contentType = sanitizeContentType(srcMeta.content_type, toPath);
-		const stagedToKey = r2ObjectKey();
-		await this.copyR2ObjectByKey(
-			resolveFileR2Key(srcMeta),
-			stagedToKey,
-			fromPath,
-			srcMeta.size,
-			contentType,
-		);
+		const stagedToKey = canZeroCopy ? srcMeta.r2_key! : r2ObjectKey();
+		if (!canZeroCopy) {
+			await this.copyR2ObjectByKey(
+				resolveFileR2Key(srcMeta),
+				stagedToKey,
+				fromPath,
+				srcMeta.size,
+				contentType,
+			);
+		}
 
 		const now = Date.now();
 		const newDestVersion = destExisting ? destExisting.version + 1 : 1;
@@ -1673,18 +2169,79 @@ export class VaultService {
 				stagedToKey,
 			);
 
+		const stmts: D1PreparedStatement[] = [
+			toWriteStmt,
+			fromDelStmt,
+			this.db.prepare(
+				`UPDATE sync_meta SET value = value + 2 WHERE key = 'last_seq' AND changes() = 1`,
+			),
+		];
+		const destAtomicArchived = Boolean(
+			destExisting && destExisting.deleted === 0 && destDisposition === "atomic-objects",
+		);
+		const srcAtomicArchived = Boolean(!canZeroCopy && srcDisposition === "atomic-objects");
+		if (destAtomicArchived && destExisting) {
+			stmts.push(
+				this.db
+					.prepare(
+						`INSERT INTO revisions (path, version, sha256, size, r2_key, reason, created_at, created_by)
+						 SELECT ?, ?, ?, ?, ?, 'overwrite', ?, ?
+						 WHERE EXISTS (
+						   SELECT 1 FROM files
+						   WHERE path = ? AND version = ? AND deleted = 0 AND r2_key = ?
+						 )`,
+					)
+					.bind(
+						destExisting.path,
+						destExisting.version,
+						destExisting.sha256,
+						destExisting.size,
+						resolveFileR2Key(destExisting),
+						now,
+						input.updatedBy,
+						toPath,
+						newDestVersion,
+						stagedToKey,
+					),
+			);
+		}
+		if (srcAtomicArchived) {
+			stmts.push(
+				this.db
+					.prepare(
+						`INSERT INTO revisions (path, version, sha256, size, r2_key, reason, created_at, created_by)
+						 SELECT ?, ?, ?, ?, ?, 'delete', ?, ?
+						 WHERE EXISTS (
+						   SELECT 1 FROM files
+						   WHERE path = ? AND version = ? AND deleted = 1
+						 )`,
+					)
+					.bind(
+						srcMeta.path,
+						srcMeta.version,
+						srcMeta.sha256,
+						srcMeta.size,
+						resolveFileR2Key(srcMeta),
+						now,
+						input.updatedBy,
+						fromPath,
+						newFromVersion,
+					),
+			);
+		}
+		stmts.push(
+			this.db.prepare(`SELECT * FROM files WHERE path = ?`).bind(fromPath),
+			this.db.prepare(`SELECT * FROM files WHERE path = ?`).bind(toPath),
+		);
+
 		let toRecord: FileRecord | null = null;
 		let fromRecord: FileRecord | null = null;
 		try {
-			const [toRes, fromRes, , fetchFromRes, fetchToRes] = await this.db.batch([
-				toWriteStmt,
-				fromDelStmt,
-				this.db.prepare(
-					`UPDATE sync_meta SET value = value + 2 WHERE key = 'last_seq' AND changes() = 1`,
-				),
-				this.db.prepare(`SELECT * FROM files WHERE path = ?`).bind(fromPath),
-				this.db.prepare(`SELECT * FROM files WHERE path = ?`).bind(toPath),
-			]);
+			const batchRes = await this.db.batch(stmts);
+			const toRes = batchRes[0];
+			const fromRes = batchRes[1];
+			const fetchFromRes = batchRes[batchRes.length - 2];
+			const fetchToRes = batchRes[batchRes.length - 1];
 			fromRecord = (fetchFromRes.results?.[0] as FileRecord | undefined) ?? null;
 			toRecord = (fetchToRes.results?.[0] as FileRecord | undefined) ?? null;
 
@@ -1700,49 +2257,126 @@ export class VaultService {
 				);
 			}
 		} catch (err) {
-			await this.bucket.delete(stagedToKey).catch(() => {});
+			if (!canZeroCopy) {
+				await this.bucket.delete(stagedToKey).catch(() => {});
+			}
 			throw err;
 		}
 
-		const overwrittenDestBytes = destExisting && destExisting.deleted === 0 ? destExisting.size : 0;
-		adjustR2UsageCache({
+		const hadActiveDest = Boolean(destExisting && destExisting.deleted === 0);
+		const overwrittenDestBytes = hadActiveDest && destExisting ? destExisting.size : 0;
+		const atomicRevBytes =
+			(destAtomicArchived && destExisting ? destExisting.size : 0) +
+			(srcAtomicArchived ? srcMeta.size : 0);
+		const atomicRevCount = (destAtomicArchived ? 1 : 0) + (srcAtomicArchived ? 1 : 0);
+		adjustR2UsageCache(this.db, {
 			filesBytes: -overwrittenDestBytes,
-			objectCount: overwrittenDestBytes > 0 ? -1 : 0,
+			revisionsBytes: atomicRevBytes,
+			objectCount: (hadActiveDest ? -1 : 0) + atomicRevCount,
 		});
 
-		if (destExisting && destExisting.deleted === 0) {
-			await this.archivePreviousObject(destExisting, "overwrite", input.updatedBy).catch((err) => {
-				console.warn("Destination revision archive skipped after move:", err);
-				return false;
-			});
-		}
-		await this.archivePreviousObject(srcMeta, "delete", input.updatedBy).catch((err) => {
-			console.warn("Source revision archive skipped after move:", err);
-			return false;
-		});
-		await this.removeFromSearchIndex(fromPath).catch(() => {});
-
-		if (srcIndexed && shouldIndexText(toPath, toRecord.size)) {
-			await this.upsertSearchIndex(
-				toRecord.path,
-				toRecord.version,
-				toRecord.updated_at,
-				srcIndexed.content,
-			).catch(() => {});
-		} else {
-			await this.removeFromSearchIndex(toRecord.path).catch(() => {});
-		}
 		if (isAgentsInstructionPath(fromPath) || isAgentsInstructionPath(toRecord.path)) {
 			agentsMdCache.delete(this.db);
 		}
 
-		await this.notifyHub({
-			seq: toRecord.seq,
-			path: toRecord.path,
-			action: "move",
-			actor: input.updatedBy,
-		});
+		const sideEffects: Promise<unknown>[] = [
+			this.notifyHub({
+				seq: toRecord.seq,
+				path: toRecord.path,
+				action: "move",
+				actor: input.updatedBy,
+			}),
+		];
 
+		if (destExisting && destExisting.deleted === 0) {
+			if (destDisposition === "atomic-objects") {
+				sideEffects.push(
+					this.pruneOldRevisions(destExisting.path).catch((err) =>
+						console.warn("Destination revision prune skipped after move:", err),
+					),
+				);
+			} else if (destDisposition === "skip-oversize" || destDisposition === "skip-coalesce") {
+				sideEffects.push(
+					this.bucket
+						.delete(resolveFileR2Key(destExisting))
+						.catch(() => {})
+						.then(() =>
+							this.cleanupOrphanDerivedCaches(
+								destExisting.path,
+								destExisting.sha256,
+								destExisting.content_type,
+							).catch(() => {}),
+						),
+				);
+			} else if (destDisposition === "legacy") {
+				sideEffects.push(
+					this.archivePreviousObject(destExisting, "overwrite", input.updatedBy, {
+						nextSize: srcMeta.size,
+					}).catch((err) => {
+						console.warn("Destination revision archive skipped after move:", err);
+						return false;
+					}),
+				);
+			}
+		}
+
+		if (!canZeroCopy) {
+			if (srcDisposition === "atomic-objects") {
+				sideEffects.push(
+					this.pruneOldRevisions(srcMeta.path).catch((err) =>
+						console.warn("Source revision prune skipped after move:", err),
+					),
+				);
+			} else if (srcDisposition === "skip-oversize") {
+				sideEffects.push(
+					this.bucket
+						.delete(resolveFileR2Key(srcMeta))
+						.catch(() => {})
+						.then(() =>
+							this.cleanupOrphanDerivedCaches(
+								srcMeta.path,
+								srcMeta.sha256,
+								srcMeta.content_type,
+							).catch(() => {}),
+						),
+				);
+			} else if (srcDisposition === "legacy") {
+				sideEffects.push(
+					this.archivePreviousObject(srcMeta, "delete", input.updatedBy).catch((err) => {
+						console.warn("Source revision archive skipped after move:", err);
+						return false;
+					}),
+				);
+			}
+		}
+
+		const needsBackfill = shouldIndexText(toPath, toRecord.size) && !srcIndexed;
+		const indexUpdate = (async () => {
+			await this.removeFromSearchIndex(fromPath);
+			if (srcIndexed && shouldIndexText(toPath, toRecord.size)) {
+				await this.upsertSearchIndex(
+					toRecord.path,
+					toRecord.version,
+					toRecord.updated_at,
+					srcIndexed.content,
+				);
+			} else {
+				await this.removeFromSearchIndex(toRecord.path);
+			}
+		})()
+			.then(() => {
+				if (needsBackfill) {
+					lastSearchCatchupClean.delete(this.db);
+				} else {
+					advanceSearchCatchupCleanSeq(this.db, toRecord!.seq - 2, toRecord!.seq);
+				}
+			})
+			.catch(() => {
+				lastSearchCatchupClean.delete(this.db);
+			});
+		sideEffects.push(indexUpdate);
+
+		await Promise.all(sideEffects);
 		return { from: fromRecord, to: toRecord };
 	}
 
@@ -1821,41 +2455,73 @@ export class VaultService {
 		}>;
 	}> {
 		await this.ensureSchema();
-		const [latestSeq, filesRes] = await Promise.all([
-			this.getLatestSeq(),
-			this.db
-				.prepare(
-					`SELECT path, version, size, updated_at, updated_by
-					 FROM files
-					 WHERE deleted = 0
-					 ORDER BY updated_at DESC
-					 LIMIT 5000`,
-				)
-				.all<{
-					path: string;
-					version: number;
-					size: number;
-					updated_at: number;
-					updated_by: string;
-				}>(),
+		const safeFilter = protectedSqlFilter();
+		const [seqRes, aggRes, recentRes, pathsRes] = await this.db.batch([
+			this.db.prepare(`SELECT value FROM sync_meta WHERE key = 'last_seq'`),
+			this.db.prepare(
+				`SELECT
+				   COUNT(*) AS total_files,
+				   COALESCE(SUM(size), 0) AS total_bytes,
+				   COALESCE(SUM(CASE WHEN lower(path) LIKE '%.md' THEN 1 ELSE 0 END), 0) AS md_files,
+				   COALESCE(SUM(CASE WHEN lower(path) LIKE '%.pdf' THEN 1 ELSE 0 END), 0) AS pdf_files,
+				   COALESCE(SUM(CASE
+				     WHEN lower(path) LIKE '%.png'
+				       OR lower(path) LIKE '%.jpg'
+				       OR lower(path) LIKE '%.jpeg'
+				       OR lower(path) LIKE '%.gif'
+				       OR lower(path) LIKE '%.webp'
+				     THEN 1 ELSE 0 END), 0) AS img_files
+				 FROM files
+				 WHERE deleted = 0 AND ${safeFilter}`,
+			),
+			this.db.prepare(
+				`SELECT path, version, size, updated_at, updated_by
+				 FROM files
+				 WHERE deleted = 0 AND ${safeFilter}
+				 ORDER BY updated_at DESC, path ASC
+				 LIMIT 20`,
+			),
+			this.db.prepare(
+				`SELECT path, size
+				 FROM files
+				 WHERE deleted = 0 AND ${safeFilter}
+				 ORDER BY path ASC
+				 LIMIT 10000`,
+			),
 		]);
-		const allFiles = filesRes.results ?? [];
 
-		const visible = allFiles.filter((f) => !isMcpProtectedPath(f.path));
+		const latestSeq = (seqRes.results?.[0] as { value: number } | undefined)?.value ?? 0;
+		const agg = aggRes.results?.[0] as
+			| {
+					total_files: number;
+					total_bytes: number;
+					md_files: number;
+					pdf_files: number;
+					img_files: number;
+			  }
+			| undefined;
+
+		let totalFiles = Number(agg?.total_files ?? 0);
+		let totalBytes = Number(agg?.total_bytes ?? 0);
+		let markdownFiles = Number(agg?.md_files ?? 0);
+		let pdfFiles = Number(agg?.pdf_files ?? 0);
+		let imageFiles = Number(agg?.img_files ?? 0);
+
 		const folderCounts = new Map<string, number>();
-		let markdownFiles = 0;
-		let pdfFiles = 0;
-		let imageFiles = 0;
-		let totalBytes = 0;
-
-		for (const file of visible) {
-			totalBytes += file.size;
-			if (file.path.toLowerCase().endsWith(".md")) {
-				markdownFiles++;
-			} else if (isPdfPath(file.path)) {
-				pdfFiles++;
-			} else if (isImagePath(file.path)) {
-				imageFiles++;
+		const pathRows = (pathsRes.results as Array<{ path: string; size: number }> | undefined) ?? [];
+		for (const file of pathRows) {
+			if (isMcpProtectedPath(file.path)) {
+				// Adjust SQL aggregates if any Windows 8.3 short alias (e.g. OBSIDI~1) bypassed SQL filters.
+				totalFiles = Math.max(0, totalFiles - 1);
+				totalBytes = Math.max(0, totalBytes - file.size);
+				if (file.path.toLowerCase().endsWith(".md")) {
+					markdownFiles = Math.max(0, markdownFiles - 1);
+				} else if (isPdfPath(file.path)) {
+					pdfFiles = Math.max(0, pdfFiles - 1);
+				} else if (isImagePath(file.path)) {
+					imageFiles = Math.max(0, imageFiles - 1);
+				}
+				continue;
 			}
 			const slashIdx = file.path.lastIndexOf("/");
 			const folder = slashIdx > 0 ? file.path.slice(0, slashIdx) : "/";
@@ -1866,8 +2532,18 @@ export class VaultService {
 			.map(([folder, count]) => ({ folder, count }))
 			.sort((a, b) => b.count - a.count || a.folder.localeCompare(b.folder));
 
-		const recentFiles = [...visible]
-			.sort((a, b) => b.updated_at - a.updated_at)
+		const recentRows =
+			(recentRes.results as
+				| Array<{
+						path: string;
+						version: number;
+						size: number;
+						updated_at: number;
+						updated_by: string;
+				  }>
+				| undefined) ?? [];
+		const recentFiles = recentRows
+			.filter((f) => !isMcpProtectedPath(f.path))
 			.slice(0, 10)
 			.map((f) => ({
 				path: f.path,
@@ -1879,7 +2555,7 @@ export class VaultService {
 
 		return {
 			latestSeq,
-			totalFiles: visible.length,
+			totalFiles,
 			markdownFiles,
 			pdfFiles,
 			imageFiles,
@@ -1911,7 +2587,7 @@ export class VaultService {
 		const { meta, unchanged } = await this.putFile({
 			path,
 			data: bytes,
-			contentType: guessContentType(path),
+			contentType: obj.httpMetadata?.contentType || guessContentType(path),
 			updatedBy: input.updatedBy,
 			skipNotify: true,
 		});
@@ -1952,7 +2628,7 @@ export class VaultService {
 		const contextLines =
 			options.contextLines !== undefined ? Math.max(0, Math.min(options.contextLines, 10)) : 2;
 
-		// Single-file exact grep mode: check D1 search index first, fall back to R2 so >512 KB notes also work.
+		// Single-file exact grep mode: check D1 search index first, fall back to direct R2 read so >512 KB notes also work.
 		if (options.path) {
 			const targetPath = normalizeVaultPath(options.path);
 			if (isMcpProtectedPath(targetPath) || !isTextNotePath(targetPath)) {
@@ -1966,11 +2642,27 @@ export class VaultService {
 				.prepare(`SELECT version, content FROM note_search_index WHERE path = ?`)
 				.bind(meta.path)
 				.first<{ version: number; content: string }>();
-			const text =
-				indexed && indexed.version === meta.version
-					? indexed.content
-					: (await this.readNoteText(meta.path, { maxBytes: MAX_SEARCH_SINGLE_FILE_BYTES }))
-							.content;
+			let text: string;
+			if (indexed && indexed.version === meta.version) {
+				text = indexed.content;
+			} else {
+				if (meta.size > MAX_SEARCH_SINGLE_FILE_BYTES) {
+					throw new VaultPathError(
+						`Note "${meta.path}" (${(meta.size / (1024 * 1024)).toFixed(2)} MB) exceeds max text read limit (${(MAX_SEARCH_SINGLE_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB).`,
+					);
+				}
+				const obj = await this.bucket.get(resolveFileR2Key(meta));
+				if (!obj) {
+					throw new NotFoundError(`Object missing in R2 for: ${meta.path}`);
+				}
+				if (obj.size > MAX_SEARCH_SINGLE_FILE_BYTES) {
+					await obj.body?.cancel().catch(() => {});
+					throw new VaultPathError(
+						`Note "${meta.path}" (${(obj.size / (1024 * 1024)).toFixed(2)} MB) exceeds max text read limit (${(MAX_SEARCH_SINGLE_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB).`,
+					);
+				}
+				text = await obj.text();
+			}
 			const maxMatches =
 				options.maxMatchesPerFile !== undefined
 					? Math.max(1, Math.min(options.maxMatchesPerFile, 50))
@@ -2005,11 +2697,13 @@ export class VaultService {
 
 		const normalizedPrefix = cleanOptionalPrefix(options.prefix);
 		const prefixLike = normalizedPrefix ? `${normalizedPrefix.replace(/[%_\\]/g, "\\$&")}/%` : "";
+		const protectedFilterF = protectedSqlFilter("f");
 		const pathSql = normalizedPrefix
 			? `SELECT f.path, f.version, f.updated_at
 			   FROM files f
 			   LEFT JOIN note_search_index i ON i.path = f.path
 			   WHERE f.deleted = 0
+			     AND ${protectedFilterF}
 			     AND (f.path = ? OR f.path LIKE ? ESCAPE '\\')
 			     AND (
 			       instr(COALESCE(i.path_lower, lower(f.path)), ?) > 0
@@ -2021,6 +2715,7 @@ export class VaultService {
 			   FROM files f
 			   LEFT JOIN note_search_index i ON i.path = f.path
 			   WHERE f.deleted = 0
+			     AND ${protectedFilterF}
 			     AND (
 			       instr(COALESCE(i.path_lower, lower(f.path)), ?) > 0
 			       OR instr(f.path, ?) > 0
@@ -2058,28 +2753,30 @@ export class VaultService {
 			if (results.length >= maxResults) return results;
 		}
 
-		const queryIndexedRows = async (
+		const scanIndexedRows = async (
 			whereSql: string,
 			bindings: Array<string | number>,
-			totalRowLimit: number,
-		) => {
-			const prefixClause = normalizedPrefix ? `AND (f.path = ? OR f.path LIKE ? ESCAPE '\\')` : "";
-			const collected: Array<{
+			maxRowsToInspect: number,
+			onRow: (row: {
 				path: string;
 				version: number;
 				updated_at: number;
 				content: string;
-			}> = [];
+			}) => boolean,
+		) => {
+			const prefixClause = normalizedPrefix ? `AND (f.path = ? OR f.path LIKE ? ESCAPE '\\')` : "";
+			let inspected = 0;
 			let scannedBytes = 0;
 			let offset = 0;
 
-			while (collected.length < totalRowLimit && scannedBytes < MAX_SEARCH_SCAN_BYTES) {
-				const pageSize = Math.min(MAX_SEARCH_QUERY_PAGE_ROWS, totalRowLimit - collected.length);
+			while (inspected < maxRowsToInspect && scannedBytes < MAX_SEARCH_SCAN_BYTES) {
+				const pageSize = Math.min(MAX_SEARCH_QUERY_PAGE_ROWS, maxRowsToInspect - inspected);
 				const sql = `
 					SELECT f.path, f.version, f.updated_at, i.content
 					FROM note_search_index i
 					JOIN files f ON f.path = i.path
 					WHERE f.deleted = 0
+					  AND ${protectedFilterF}
 					  ${prefixClause}
 					  AND (${whereSql})
 					ORDER BY f.updated_at DESC, f.path ASC
@@ -2094,54 +2791,66 @@ export class VaultService {
 					.all<{ path: string; version: number; updated_at: number; content: string }>();
 				const page = res.results ?? [];
 				for (const row of page) {
-					collected.push(row);
+					inspected++;
 					scannedBytes += row.content.length;
-					if (scannedBytes >= MAX_SEARCH_SCAN_BYTES) break;
+					if (!onRow(row)) return;
+					if (scannedBytes >= MAX_SEARCH_SCAN_BYTES) return;
 				}
 				if (page.length < pageSize) break;
 				offset += page.length;
 			}
-			return collected;
 		};
 
-		// 2. Exact phrase content matches in D1 SQLite index (zero R2 reads).
-		const phraseRows = await queryIndexedRows(
+		// 2. Exact phrase content matches in D1 SQLite index (zero R2 reads, streamed page-by-page).
+		await scanIndexedRows(
 			`instr(COALESCE(i.content_lower, lower(i.content)), ?) > 0`,
 			[qLower],
 			maxResults * 2,
+			(row) => {
+				if (matchedPaths.has(row.path) || isMcpProtectedPath(row.path)) return true;
+				const extracted = extractLineMatches(row.content, qLower, terms, {
+					contextLines,
+					maxMatches,
+				});
+				results.push({
+					path: row.path,
+					version: row.version,
+					updatedAt: row.updated_at,
+					matchType: "content",
+					matches: extracted.matches,
+					totalMatches: extracted.totalMatches,
+					...(extracted.truncated ? { truncated: true } : {}),
+				});
+				matchedPaths.add(row.path);
+				return results.length < maxResults;
+			},
 		);
-		for (const row of phraseRows) {
-			if (matchedPaths.has(row.path) || isMcpProtectedPath(row.path)) continue;
-			const extracted = extractLineMatches(row.content, qLower, terms, {
-				contextLines,
-				maxMatches,
-			});
-			results.push({
-				path: row.path,
-				version: row.version,
-				updatedAt: row.updated_at,
-				matchType: "content",
-				matches: extracted.matches,
-				totalMatches: extracted.totalMatches,
-				...(extracted.truncated ? { truncated: true } : {}),
-			});
-			matchedPaths.add(row.path);
-			if (results.length >= maxResults) return results;
-		}
+		if (results.length >= maxResults) return results;
 
-		// 3. Multi-term AND matching across path + content if fewer than maxResults hits were found.
+		// 3. Multi-term AND matching across path + content without SQLite string concatenation.
 		if (terms.length > 1 && results.length < maxResults) {
-			const andClause = terms
-				.slice(0, 6)
+			const sqlTerms = terms.slice(0, 6);
+			const extraTerms = terms.slice(6);
+			const andClause = sqlTerms
 				.map(
 					() =>
-						`instr(COALESCE(i.path_lower, lower(i.path)) || char(10) || COALESCE(i.content_lower, lower(i.content)), ?) > 0`,
+						`(instr(COALESCE(i.path_lower, lower(i.path)), ?) > 0 OR instr(COALESCE(i.content_lower, lower(i.content)), ?) > 0)`,
 				)
 				.join(" AND ");
-			const tokenRows = await queryIndexedRows(andClause, terms.slice(0, 6), maxResults * 2);
-			for (const row of tokenRows) {
-				if (matchedPaths.has(row.path) || isMcpProtectedPath(row.path)) continue;
-				const allInPath = terms.every((t) => row.path.toLowerCase().includes(t));
+			const andBinds: string[] = [];
+			for (const term of sqlTerms) {
+				andBinds.push(term, term);
+			}
+			await scanIndexedRows(andClause, andBinds, maxResults * 3, (row) => {
+				if (matchedPaths.has(row.path) || isMcpProtectedPath(row.path)) return true;
+				const pathLower = row.path.toLowerCase();
+				if (extraTerms.length > 0) {
+					const contentLower = row.content.toLowerCase();
+					if (!extraTerms.every((t) => pathLower.includes(t) || contentLower.includes(t))) {
+						return true;
+					}
+				}
+				const allInPath = terms.every((t) => pathLower.includes(t));
 				const extracted = allInPath
 					? null
 					: extractLineMatches(row.content, qLower, terms, {
@@ -2162,11 +2871,40 @@ export class VaultService {
 						: {}),
 				});
 				matchedPaths.add(row.path);
-				if (results.length >= maxResults) return results;
-			}
+				return results.length < maxResults;
+			});
 		}
 
 		return results;
+	}
+
+	private async getQuotaPolicy(): Promise<{ stopPercent: number; storedQuotaGb: number | null }> {
+		const now = Date.now();
+		const cached = r2PolicyCaches.get(this.db);
+		if (cached && cached.expiresAt > now) {
+			return { stopPercent: cached.stopPercent, storedQuotaGb: cached.storedQuotaGb };
+		}
+		await this.ensureSchema();
+		const res = await this.db
+			.prepare(
+				`SELECT key, value FROM sync_meta WHERE key IN ('r2_quota_stop_percent', 'r2_quota_bytes')`,
+			)
+			.all<{ key: string; value: number }>();
+		let stopPercent = 95;
+		let storedQuotaGb: number | null = null;
+		for (const row of res.results ?? []) {
+			if (row.key === "r2_quota_stop_percent" && Number.isFinite(row.value)) {
+				stopPercent = Math.max(0, Math.min(100, Math.round(row.value)));
+			} else if (row.key === "r2_quota_bytes" && Number.isFinite(row.value) && row.value > 0) {
+				storedQuotaGb = Math.round((row.value / BYTES_PER_GB) * 100) / 100;
+			}
+		}
+		r2PolicyCaches.set(this.db, {
+			expiresAt: now + R2_POLICY_CACHE_TTL_MS,
+			stopPercent,
+			storedQuotaGb,
+		});
+		return { stopPercent, storedQuotaGb };
 	}
 
 	async getR2Usage(options: {
@@ -2176,138 +2914,179 @@ export class VaultService {
 		forceRefresh?: boolean;
 	}): Promise<R2UsageReport> {
 		await this.ensureSchema();
+		if (options.forceRefresh) {
+			await this.cleanupStaleMultipartUploads().catch((err) => {
+				console.warn("Stale multipart upload cleanup on usage refresh skipped:", err);
+			});
+		}
 		const now = Date.now();
 		const accountId = options.accountId?.trim() || "";
 		const apiToken = options.apiToken?.trim() || "";
-		const storedQuotaGb = await this.getStoredQuotaGb();
+		const { storedQuotaGb } = await this.getQuotaPolicy();
 		const effectiveQuotaGb = storedQuotaGb ?? options.quotaGb;
 		const quotaBytes = resolveR2QuotaBytes(effectiveQuotaGb);
 		const quotaGb = Math.round((quotaBytes / BYTES_PER_GB) * 100) / 100;
 		const cacheKey = `${accountId}:${apiToken ? "cf" : "d1"}:${quotaBytes}`;
+		const dbCache = getR2UsageCacheMap(this.db);
 
 		if (!options.forceRefresh) {
-			const hit = r2UsageCache.get(cacheKey);
+			const hit = dbCache.get(cacheKey);
 			if (hit && hit.expiresAt > now) {
 				return { ...hit.report, cached: true };
 			}
 		}
 
-		const [filesRow, revisionsRow] = await Promise.all([
-			this.db
-				.prepare(
-					`SELECT COALESCE(SUM(size), 0) AS bytes, COUNT(*) AS cnt FROM files WHERE deleted = 0`,
-				)
-				.first<{ bytes: number; cnt: number }>(),
-			this.db
-				.prepare(`SELECT COALESCE(SUM(size), 0) AS bytes, COUNT(*) AS cnt FROM revisions`)
-				.first<{ bytes: number; cnt: number }>(),
-		]);
-
-		const filesBytes = Number(filesRow?.bytes ?? 0);
-		const filesCount = Number(filesRow?.cnt ?? 0);
-		const revisionsBytes = Number(revisionsRow?.bytes ?? 0);
-		const revisionsCount = Number(revisionsRow?.cnt ?? 0);
-
-		const toPercent = (bytes: number) => Math.round((bytes / quotaBytes) * 10_000) / 100;
-
-		let apiError: string | undefined;
-		if (apiToken && accountId) {
-			try {
-				const res = await fetch(
-					`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/r2/metrics`,
-					{
-						method: "GET",
-						headers: {
-							Authorization: `Bearer ${apiToken}`,
-							"Content-Type": "application/json",
-						},
-						signal: AbortSignal.timeout(R2_METRICS_TIMEOUT_MS),
-					},
-				);
-				if (!res.ok) {
-					apiError = `Cloudflare API HTTP ${res.status}`;
-				} else {
-					const payload = (await res.json()) as {
-						success?: boolean;
-						errors?: Array<{ message?: string }>;
-						result?: {
-							standard?: {
-								published?: { objects?: number; payloadSize?: number };
-								uploaded?: { objects?: number; payloadSize?: number };
-							};
-							infrequentAccess?: {
-								published?: { objects?: number; payloadSize?: number };
-								uploaded?: { objects?: number; payloadSize?: number };
-							};
-						};
-					};
-					if (payload.success === false || !payload.result) {
-						console.warn("Cloudflare R2 metrics error payload:", payload.errors);
-						apiError = "Cloudflare R2 metrics API error";
-					} else {
-						const std = payload.result.standard;
-						const ia = payload.result.infrequentAccess;
-						const publishedBytes =
-							Number(std?.published?.payloadSize ?? 0) + Number(ia?.published?.payloadSize ?? 0);
-						const uploadedBytes =
-							Number(std?.uploaded?.payloadSize ?? 0) + Number(ia?.uploaded?.payloadSize ?? 0);
-						const objectCount =
-							Number(std?.published?.objects ?? 0) +
-							Number(std?.uploaded?.objects ?? 0) +
-							Number(ia?.published?.objects ?? 0) +
-							Number(ia?.uploaded?.objects ?? 0);
-						const usedBytes = publishedBytes + uploadedBytes;
-						const report: R2UsageReport = {
-							source: "cloudflare-api",
-							usedBytes,
-							freeQuotaBytes: quotaBytes,
-							quotaGb,
-							usedPercent: toPercent(usedBytes),
-							objectCount,
-							publishedBytes,
-							uploadedBytes,
-							filesBytes,
-							revisionsBytes,
-							cached: false,
-							checkedAt: now,
-						};
-						setR2UsageCache(cacheKey, now + R2_USAGE_CACHE_TTL_MS, report);
-						return report;
-					}
-				}
-			} catch (err) {
-				console.warn("Cloudflare R2 metrics request failed:", err);
-				apiError = "Cloudflare R2 metrics request failed";
+		const inFlightMap = getR2UsageInFlightMap(this.db);
+		if (!options.forceRefresh) {
+			const existingPromise = inFlightMap.get(cacheKey);
+			if (existingPromise) {
+				return existingPromise;
 			}
 		}
 
-		const estimatedBytes = filesBytes + revisionsBytes;
-		const estimateReport: R2UsageReport = {
-			source: "d1-estimate",
-			usedBytes: estimatedBytes,
-			freeQuotaBytes: quotaBytes,
-			quotaGb,
-			usedPercent: toPercent(estimatedBytes),
-			objectCount: filesCount + revisionsCount,
-			publishedBytes: estimatedBytes,
-			uploadedBytes: 0,
-			filesBytes,
-			revisionsBytes,
-			cached: false,
-			checkedAt: now,
-			...(apiError ? { apiError } : {}),
-		};
-		setR2UsageCache(cacheKey, now + R2_USAGE_CACHE_TTL_MS, estimateReport);
-		return estimateReport;
+		const computePromise = (async (): Promise<R2UsageReport> => {
+			const d1SumsPromise = this.db.batch([
+				this.db.prepare(
+					`SELECT COALESCE(SUM(size), 0) AS bytes, COUNT(*) AS cnt FROM files WHERE deleted = 0`,
+				),
+				this.db.prepare(`SELECT COALESCE(SUM(size), 0) AS bytes, COUNT(*) AS cnt FROM revisions`),
+			]);
+
+			const cfMetricsPromise: Promise<{
+				ok: boolean;
+				publishedBytes?: number;
+				uploadedBytes?: number;
+				objectCount?: number;
+				apiError?: string;
+			} | null> =
+				apiToken && accountId
+					? (async () => {
+							try {
+								const res = await fetch(
+									`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/r2/metrics`,
+									{
+										method: "GET",
+										headers: {
+											Authorization: `Bearer ${apiToken}`,
+											"Content-Type": "application/json",
+										},
+										signal: AbortSignal.timeout(R2_METRICS_TIMEOUT_MS),
+									},
+								);
+								if (!res.ok) {
+									return { ok: false, apiError: `Cloudflare API HTTP ${res.status}` };
+								}
+								const payload = (await res.json()) as {
+									success?: boolean;
+									errors?: Array<{ message?: string }>;
+									result?: {
+										standard?: {
+											published?: { objects?: number; payloadSize?: number };
+											uploaded?: { objects?: number; payloadSize?: number };
+										};
+										infrequentAccess?: {
+											published?: { objects?: number; payloadSize?: number };
+											uploaded?: { objects?: number; payloadSize?: number };
+										};
+									};
+								};
+								if (payload.success === false || !payload.result) {
+									console.warn("Cloudflare R2 metrics error payload:", payload.errors);
+									return { ok: false, apiError: "Cloudflare R2 metrics API error" };
+								}
+								const std = payload.result.standard;
+								const ia = payload.result.infrequentAccess;
+								const publishedBytes =
+									Number(std?.published?.payloadSize ?? 0) +
+									Number(ia?.published?.payloadSize ?? 0);
+								const uploadedBytes =
+									Number(std?.uploaded?.payloadSize ?? 0) + Number(ia?.uploaded?.payloadSize ?? 0);
+								const objectCount =
+									Number(std?.published?.objects ?? 0) +
+									Number(std?.uploaded?.objects ?? 0) +
+									Number(ia?.published?.objects ?? 0) +
+									Number(ia?.uploaded?.objects ?? 0);
+								return { ok: true, publishedBytes, uploadedBytes, objectCount };
+							} catch (err) {
+								console.warn("Cloudflare R2 metrics request failed:", err);
+								return { ok: false, apiError: "Cloudflare R2 metrics request failed" };
+							}
+						})()
+					: Promise.resolve(null);
+
+			const [[filesRes, revisionsRes], cfMetrics] = await Promise.all([
+				d1SumsPromise,
+				cfMetricsPromise,
+			]);
+
+			const filesRow = filesRes.results?.[0] as { bytes: number; cnt: number } | undefined;
+			const revisionsRow = revisionsRes.results?.[0] as { bytes: number; cnt: number } | undefined;
+			const filesBytes = Number(filesRow?.bytes ?? 0);
+			const filesCount = Number(filesRow?.cnt ?? 0);
+			const revisionsBytes = Number(revisionsRow?.bytes ?? 0);
+			const revisionsCount = Number(revisionsRow?.cnt ?? 0);
+
+			const toPercent = (bytes: number) => Math.round((bytes / quotaBytes) * 10_000) / 100;
+			const checkedAt = Date.now();
+
+			if (cfMetrics?.ok) {
+				const publishedBytes = cfMetrics.publishedBytes ?? 0;
+				const uploadedBytes = cfMetrics.uploadedBytes ?? 0;
+				const usedBytes = publishedBytes + uploadedBytes;
+				const report: R2UsageReport = {
+					source: "cloudflare-api",
+					usedBytes,
+					freeQuotaBytes: quotaBytes,
+					quotaGb,
+					usedPercent: toPercent(usedBytes),
+					objectCount: cfMetrics.objectCount ?? 0,
+					publishedBytes,
+					uploadedBytes,
+					filesBytes,
+					revisionsBytes,
+					cached: false,
+					checkedAt,
+				};
+				setR2UsageCache(this.db, cacheKey, checkedAt + R2_USAGE_CACHE_TTL_MS, report);
+				return report;
+			}
+
+			const estimatedBytes = filesBytes + revisionsBytes;
+			const estimateReport: R2UsageReport = {
+				source: "d1-estimate",
+				usedBytes: estimatedBytes,
+				freeQuotaBytes: quotaBytes,
+				quotaGb,
+				usedPercent: toPercent(estimatedBytes),
+				objectCount: filesCount + revisionsCount,
+				publishedBytes: estimatedBytes,
+				uploadedBytes: 0,
+				filesBytes,
+				revisionsBytes,
+				cached: false,
+				checkedAt,
+				...(cfMetrics?.apiError ? { apiError: cfMetrics.apiError } : {}),
+			};
+			setR2UsageCache(this.db, cacheKey, checkedAt + R2_USAGE_CACHE_TTL_MS, estimateReport);
+			return estimateReport;
+		})();
+
+		if (!options.forceRefresh) {
+			inFlightMap.set(cacheKey, computePromise);
+			try {
+				return await computePromise;
+			} finally {
+				if (inFlightMap.get(cacheKey) === computePromise) {
+					inFlightMap.delete(cacheKey);
+				}
+			}
+		}
+		return computePromise;
 	}
 
 	async getQuotaStopPercent(): Promise<number> {
-		await this.ensureSchema();
-		const row = await this.db
-			.prepare(`SELECT value FROM sync_meta WHERE key = 'r2_quota_stop_percent'`)
-			.first<{ value: number }>();
-		if (!row || !Number.isFinite(row.value)) return 95;
-		return Math.max(0, Math.min(100, Math.round(row.value)));
+		const { stopPercent } = await this.getQuotaPolicy();
+		return stopPercent;
 	}
 
 	async setQuotaStopPercent(percent: number): Promise<number> {
@@ -2319,31 +3098,41 @@ export class VaultService {
 			.prepare(`INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('r2_quota_stop_percent', ?)`)
 			.bind(normalized)
 			.run();
+		const cached = r2PolicyCaches.get(this.db);
+		if (cached) {
+			cached.stopPercent = normalized;
+			cached.expiresAt = Date.now() + R2_POLICY_CACHE_TTL_MS;
+		}
 		return normalized;
 	}
 
 	async getStoredQuotaGb(): Promise<number | null> {
-		await this.ensureSchema();
-		const row = await this.db
-			.prepare(`SELECT value FROM sync_meta WHERE key = 'r2_quota_bytes'`)
-			.first<{ value: number }>();
-		if (!row || !Number.isFinite(row.value) || row.value <= 0) return null;
-		return Math.round((row.value / BYTES_PER_GB) * 100) / 100;
+		const { storedQuotaGb } = await this.getQuotaPolicy();
+		return storedQuotaGb;
 	}
 
 	async setStoredQuotaGb(quotaGb: number | null): Promise<number | null> {
 		await this.ensureSchema();
+		let saved: number | null;
 		if (quotaGb === null || !Number.isFinite(quotaGb) || quotaGb <= 0) {
 			await this.db.prepare(`DELETE FROM sync_meta WHERE key = 'r2_quota_bytes'`).run();
-			return null;
+			saved = null;
+		} else {
+			const clamped = Math.max(MIN_R2_QUOTA_GB, Math.min(MAX_R2_QUOTA_GB, quotaGb));
+			const bytes = Math.round(clamped * BYTES_PER_GB);
+			await this.db
+				.prepare(`INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('r2_quota_bytes', ?)`)
+				.bind(bytes)
+				.run();
+			saved = Math.round((bytes / BYTES_PER_GB) * 100) / 100;
 		}
-		const clamped = Math.max(MIN_R2_QUOTA_GB, Math.min(MAX_R2_QUOTA_GB, quotaGb));
-		const bytes = Math.round(clamped * BYTES_PER_GB);
-		await this.db
-			.prepare(`INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('r2_quota_bytes', ?)`)
-			.bind(bytes)
-			.run();
-		return Math.round((bytes / BYTES_PER_GB) * 100) / 100;
+		const cached = r2PolicyCaches.get(this.db);
+		if (cached) {
+			cached.storedQuotaGb = saved;
+			cached.expiresAt = Date.now() + R2_POLICY_CACHE_TTL_MS;
+		}
+		r2UsageCaches.get(this.db)?.clear();
+		return saved;
 	}
 
 	async assertWithinR2Quota(options: {
@@ -2352,26 +3141,49 @@ export class VaultService {
 		quotaGb?: string | number;
 		incomingBytes?: number;
 	}): Promise<void> {
-		const stopPercent = await this.getQuotaStopPercent();
+		const { stopPercent } = await this.getQuotaPolicy();
 		if (stopPercent <= 0) return;
-		const usage = await this.getR2Usage({
-			accountId: options.accountId,
-			apiToken: options.apiToken,
-			quotaGb: options.quotaGb,
-			forceRefresh: false,
-		});
 		const extraBytes =
 			typeof options.incomingBytes === "number" &&
 			Number.isFinite(options.incomingBytes) &&
 			options.incomingBytes > 0
 				? options.incomingBytes
 				: 0;
-		const projectedPercent =
-			Math.round(((usage.usedBytes + extraBytes) / usage.freeQuotaBytes) * 10_000) / 100;
-		if (usage.usedPercent >= stopPercent || projectedPercent >= stopPercent) {
+		const checkOverLimit = (usage: R2UsageReport) => {
+			const projectedPercent =
+				Math.round(((usage.usedBytes + extraBytes) / usage.freeQuotaBytes) * 10_000) / 100;
+			return {
+				exceeded: usage.usedPercent >= stopPercent || projectedPercent >= stopPercent,
+				projectedPercent,
+			};
+		};
+
+		let usage = await this.getR2Usage({
+			accountId: options.accountId,
+			apiToken: options.apiToken,
+			quotaGb: options.quotaGb,
+			forceRefresh: false,
+		});
+		let check = checkOverLimit(usage);
+
+		// Break potential 507 deadlock caused by stale uncommitted multipart parts before rejecting.
+		if (check.exceeded) {
+			const cleaned = await this.cleanupStaleMultipartUploads().catch(() => 0);
+			if (cleaned > 0) {
+				usage = await this.getR2Usage({
+					accountId: options.accountId,
+					apiToken: options.apiToken,
+					quotaGb: options.quotaGb,
+					forceRefresh: true,
+				});
+				check = checkOverLimit(usage);
+			}
+		}
+
+		if (check.exceeded) {
 			const quotaGb = usage.freeQuotaBytes / BYTES_PER_GB;
 			const quotaLabel = Number.isInteger(quotaGb) ? String(quotaGb) : quotaGb.toFixed(1);
-			const effectivePercent = Math.max(usage.usedPercent, projectedPercent);
+			const effectivePercent = Math.max(usage.usedPercent, check.projectedPercent);
 			throw new QuotaExceededError(
 				`R2 storage usage (${effectivePercent.toFixed(1)}%) reached protection limit (${stopPercent}%) of ${quotaLabel} GB. Write blocked to avoid overage; delete unused files, raise R2_QUOTA_GB, or adjust quotaStopPercent in Obsidian settings.`,
 			);
@@ -2380,6 +3192,7 @@ export class VaultService {
 
 	async listFilePaths(prefix?: string, limit = 5000): Promise<string[]> {
 		await this.ensureSchema();
+		const safeLimit = Math.max(1, Math.min(limit, MAX_LIST_QUERY_LIMIT));
 		const normalizedPrefix = cleanOptionalPrefix(prefix);
 		if (normalizedPrefix) {
 			const prefixLike = `${normalizedPrefix.replace(/[%_\\]/g, "\\$&")}/%`;
@@ -2390,7 +3203,7 @@ export class VaultService {
 					 ORDER BY path ASC
 					 LIMIT ?`,
 				)
-				.bind(normalizedPrefix, prefixLike, limit)
+				.bind(normalizedPrefix, prefixLike, safeLimit)
 				.all<{ path: string }>();
 			return (rows.results ?? []).map((r) => r.path);
 		}
@@ -2401,7 +3214,7 @@ export class VaultService {
 				 ORDER BY path ASC
 				 LIMIT ?`,
 			)
-			.bind(limit)
+			.bind(safeLimit)
 			.all<{ path: string }>();
 		return (rows.results ?? []).map((r) => r.path);
 	}
@@ -2424,12 +3237,16 @@ export class VaultService {
 					 LIMIT 1`,
 				)
 				.first<{ path: string; size: number; r2_key: string | null }>();
-			if (row && row.size <= MAX_SEARCH_SINGLE_FILE_BYTES) {
+			if (row && row.size <= MAX_AGENTS_MD_BYTES) {
 				const obj = await this.bucket.get(resolveFileR2Key(row));
 				if (obj) {
-					const trimmed = (await obj.text()).trim();
-					if (trimmed) {
-						content = trimmed;
+					if (obj.size <= MAX_AGENTS_MD_BYTES) {
+						const trimmed = (await obj.text()).trim();
+						if (trimmed) {
+							content = trimmed;
+						}
+					} else {
+						await obj.body?.cancel().catch(() => {});
 					}
 				}
 			}
@@ -2448,9 +3265,9 @@ export class VaultService {
 		limit = 5000,
 	): Promise<Array<{ path: string; size: number; updated_at: number }>> {
 		await this.ensureSchema();
-		const cleanPrefix = prefix ? prefix.trim().replace(/^[/\\]+|[/\\]+$/g, "") : "";
-		if (cleanPrefix) {
-			const normalizedPrefix = normalizeVaultPath(cleanPrefix);
+		const safeLimit = Math.max(1, Math.min(limit, MAX_LIST_QUERY_LIMIT));
+		const normalizedPrefix = cleanOptionalPrefix(prefix);
+		if (normalizedPrefix) {
 			const prefixLike = `${normalizedPrefix.replace(/[%_\\]/g, "\\$&")}/%`;
 			const rows = await this.db
 				.prepare(
@@ -2460,7 +3277,7 @@ export class VaultService {
 					 ORDER BY path ASC
 					 LIMIT ?`,
 				)
-				.bind(normalizedPrefix, prefixLike, limit)
+				.bind(normalizedPrefix, prefixLike, safeLimit)
 				.all<{ path: string; size: number; updated_at: number }>();
 			return rows.results ?? [];
 		}
@@ -2472,7 +3289,7 @@ export class VaultService {
 				 ORDER BY path ASC
 				 LIMIT ?`,
 			)
-			.bind(limit)
+			.bind(safeLimit)
 			.all<{ path: string; size: number; updated_at: number }>();
 		return rows.results ?? [];
 	}

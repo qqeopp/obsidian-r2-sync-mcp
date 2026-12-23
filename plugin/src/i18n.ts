@@ -52,3 +52,7 @@ export function isZh(locale: Locale = currentLocale): boolean {
 export function tr(zh: string, en: string, locale: Locale = currentLocale): string {
 	return locale === "zh" ? zh : en;
 }
+
+export function formatLocaleDateTime(timestamp: number, locale: Locale = currentLocale): string {
+	return new Date(timestamp).toLocaleString(locale === "zh" ? "zh-CN" : "en-US");
+}

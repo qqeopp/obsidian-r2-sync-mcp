@@ -37,17 +37,11 @@ export function prependAfterFrontmatter(
 	text: string,
 	afterFrontmatter = true,
 ): string {
-	if (!afterFrontmatter) {
-		if (!content) return text;
-		const sep = text.endsWith("\n") ? "" : "\n";
-		return `${text}${sep}${content}`;
-	}
-
 	const split = splitFrontmatter(content);
-	if (!split.hasFrontmatter) {
-		if (!content) return text;
-		const sep = text.endsWith("\n") ? "" : "\n";
-		return `${text}${sep}${content}`;
+	if (!afterFrontmatter || !split.hasFrontmatter) {
+		if (!split.body) return `${split.bom ?? ""}${text}`;
+		const sep = text.endsWith("\n") ? "" : split.eol;
+		return `${split.bom ?? ""}${text}${sep}${split.body}`;
 	}
 
 	const header = split.rawYaml
@@ -66,6 +60,7 @@ function formatYamlScalar(value: string | number | boolean): string {
 	}
 	if (
 		value === "" ||
+		hasControlChar(value) ||
 		/[:#\-[\]{}&*!|>'"%@`?\n\r]/.test(value) ||
 		/^\s|\s$/.test(value) ||
 		YAML_KEYWORD_OR_NUMBER_REGEX.test(value)
@@ -77,6 +72,10 @@ function formatYamlScalar(value: string | number | boolean): string {
 
 function formatYamlKey(key: string): string {
 	if (
+		key === "..." ||
+		key === "---" ||
+		key.includes(",") ||
+		hasControlChar(key) ||
 		/[:#[\]{}&*!|>'"%@`?\n\r]/.test(key) ||
 		/^[-\s]|[\s]$/.test(key) ||
 		YAML_KEYWORD_OR_NUMBER_REGEX.test(key)
@@ -99,10 +98,11 @@ function serializeYamlEntry(
 	return `${serializedKey}: ${formatYamlScalar(value)}`;
 }
 
+type ParsedYamlItem = { type: "entry"; key: string } | { type: "extra"; line: string };
+
 interface ParsedYamlBlock {
-	order: string[];
+	items: ParsedYamlItem[];
 	entries: Map<string, string>;
-	extraLines: string[];
 }
 
 function matchTopLevelYamlKey(line: string): { key: string; rest: string } | null {
@@ -134,16 +134,17 @@ function matchTopLevelYamlKey(line: string): { key: string; rest: string } | nul
 
 function parseSimpleYaml(rawYaml: string, eol: string): ParsedYamlBlock {
 	const lines = rawYaml ? rawYaml.split(/\r?\n/) : [];
-	const order: string[] = [];
+	const items: ParsedYamlItem[] = [];
 	const entries = new Map<string, string>();
-	const extraLines: string[] = [];
 
 	let i = 0;
 	while (i < lines.length) {
 		const line = lines[i];
 		const keyMatch = matchTopLevelYamlKey(line);
 		if (!keyMatch) {
-			extraLines.push(line);
+			if (line.trim() !== "") {
+				items.push({ type: "extra", line });
+			}
 			i++;
 			continue;
 		}
@@ -171,12 +172,12 @@ function parseSimpleYaml(rawYaml: string, eol: string): ParsedYamlBlock {
 			blockLines.pop();
 		}
 		if (!entries.has(key)) {
-			order.push(key);
+			items.push({ type: "entry", key });
 		}
 		entries.set(key, blockLines.join(eol));
 	}
 
-	return { order, entries, extraLines };
+	return { items, entries };
 }
 
 export function mergeFrontmatter(
@@ -198,21 +199,20 @@ export function mergeFrontmatter(
 			continue;
 		}
 		if (!parsed.entries.has(key)) {
-			parsed.order.push(key);
+			parsed.items.push({ type: "entry", key });
 		}
 		parsed.entries.set(key, serializeYamlEntry(key, value, eol));
 	}
 
 	const yamlLines: string[] = [];
-	for (const key of parsed.order) {
-		const serialized = parsed.entries.get(key);
-		if (serialized !== undefined) {
-			yamlLines.push(serialized);
-		}
-	}
-	for (const extra of parsed.extraLines) {
-		if (extra.trim() !== "") {
-			yamlLines.push(extra);
+	for (const item of parsed.items) {
+		if (item.type === "entry") {
+			const serialized = parsed.entries.get(item.key);
+			if (serialized !== undefined) {
+				yamlLines.push(serialized);
+			}
+		} else if (item.line.trim() !== "") {
+			yamlLines.push(item.line);
 		}
 	}
 
