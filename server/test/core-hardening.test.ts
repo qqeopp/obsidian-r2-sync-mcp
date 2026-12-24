@@ -752,6 +752,38 @@ describe("Server Core Hardening", () => {
 		});
 		expect(oracleProbe.status).toBe(400);
 
+		// Forged prefix cookie or self-computed cookie for a non-existent transaction also returns 400 before password check
+		const forgedPrefixProbe = await SELF.fetch("https://example.com/authorize", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/x-www-form-urlencoded",
+				Cookie: "__Host-oauth-consent-deadbeef=fake",
+				"CF-Connecting-IP": ip,
+			},
+			body: new URLSearchParams({
+				handle: "fake-handle",
+				decision: "approve",
+				password: "definitely-wrong-password",
+			}).toString(),
+		});
+		expect(forgedPrefixProbe.status).toBe(400);
+
+		const fakeHandleHash = await sha256Hex("nonexistent-handle");
+		const missingTxnProbe = await SELF.fetch("https://example.com/authorize", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/x-www-form-urlencoded",
+				Cookie: `__Host-oauth-consent-${fakeHandleHash.slice(0, 16)}=${fakeHandleHash}`,
+				"CF-Connecting-IP": ip,
+			},
+			body: new URLSearchParams({
+				handle: "nonexistent-handle",
+				decision: "approve",
+				password: "definitely-wrong-password",
+			}).toString(),
+		});
+		expect(missingTxnProbe.status).toBe(400);
+
 		// Secrets with trailing newline still authenticate cleanly on /sync and /authorize
 		const paddedSync = `${TEST_SYNC_TOKEN}\n`;
 		expect(isConfiguredSecretValid(paddedSync)).toBe(true);

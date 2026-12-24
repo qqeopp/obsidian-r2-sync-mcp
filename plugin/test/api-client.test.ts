@@ -887,13 +887,21 @@ describe("CloudSyncApiClient and RealtimeSyncClient security", () => {
 			await vi.advanceTimersByTimeAsync(60_000);
 			expect(ticketCount).toBe(countAfter401);
 
-			// disconnect() clears any queued coalesced event
-			client.connect();
+			// Passive reconnectNow(false) stays stopped after auth rejection, while reconnectNow(true) revives it
+			client.reconnectNow(false);
+			await Promise.resolve();
+			expect(ticketCount).toBe(countAfter401);
+
+			client.reconnectNow(true);
 			await Promise.resolve();
 			await Promise.resolve();
+			expect(ticketCount).toBe(countAfter401 + 1);
 			const sock4 = sockets[3]!;
 			sock4.readyState = FakeWs.OPEN;
 			sock4.emit("open");
+			expect(client.getState()).toBe("connected");
+
+			// disconnect() clears any queued coalesced event and is NOT revived by reconnectNow(true)
 			events.length = 0;
 			sock4.emit("message", {
 				data: JSON.stringify({ type: "sync", seq: 20, path: "d.md", action: "put", actor: "other" }),
@@ -901,6 +909,10 @@ describe("CloudSyncApiClient and RealtimeSyncClient security", () => {
 			client.disconnect();
 			await vi.advanceTimersByTimeAsync(100);
 			expect(events).toEqual([]);
+			const countAfterDisconnect = ticketCount;
+			client.reconnectNow(true);
+			await Promise.resolve();
+			expect(ticketCount).toBe(countAfterDisconnect);
 		} finally {
 			vi.useRealTimers();
 		}

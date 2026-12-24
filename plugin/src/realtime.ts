@@ -49,7 +49,8 @@ function isAuthRejectedCloseCode(code?: number): boolean {
 export class RealtimeSyncClient {
 	private ws: WebSocket | null = null;
 	private state: RealtimeState = "disconnected";
-	private stopped = true;
+	private manualStopped = true;
+	private authStopped = false;
 	private hasConnectedOnce = false;
 	private backoffMs = INITIAL_RECONNECT_MS;
 	private connectSeq = 0;
@@ -74,6 +75,10 @@ export class RealtimeSyncClient {
 
 	getState(): RealtimeState {
 		return this.state;
+	}
+
+	private isStopped(): boolean {
+		return this.manualStopped || this.authStopped;
 	}
 
 	private setState(next: RealtimeState, meta?: RealtimeStateMeta): void {
@@ -127,7 +132,7 @@ export class RealtimeSyncClient {
 			// Ignore close error on broken socket
 		}
 		this.setState("disconnected", { code, wasClean: false, reason });
-		if (!this.stopped) {
+		if (!this.isStopped()) {
 			this.scheduleReconnect();
 		}
 	}
@@ -145,7 +150,7 @@ export class RealtimeSyncClient {
 		if (this.pongTimer === null) {
 			this.pongTimer = window.setTimeout(() => {
 				this.pongTimer = null;
-				if (this.ws !== socket || this.stopped) return;
+				if (this.ws !== socket || this.isStopped()) return;
 				this.forceCloseAndReconnect(socket, 4000, "Pong timeout");
 			}, PONG_TIMEOUT_MS);
 		}
@@ -153,7 +158,8 @@ export class RealtimeSyncClient {
 	}
 
 	connect(): void {
-		this.stopped = false;
+		this.manualStopped = false;
+		this.authStopped = false;
 		if (
 			this.connectingPromise ||
 			(this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING))
@@ -183,7 +189,7 @@ export class RealtimeSyncClient {
 		this.connectingPromise = true;
 		this.connectTimer = window.setTimeout(() => {
 			this.connectTimer = null;
-			if (this.stopped || attemptSeq !== this.connectSeq || !this.connectingPromise) return;
+			if (this.isStopped() || attemptSeq !== this.connectSeq || !this.connectingPromise) return;
 			this.connectSeq++;
 			this.connectingPromise = false;
 			this.options.onLog?.(
@@ -211,11 +217,11 @@ export class RealtimeSyncClient {
 			if (attemptSeq !== this.connectSeq) return;
 			this.clearConnectTimer();
 			this.connectingPromise = false;
-			if (this.stopped) return;
+			if (this.isStopped()) return;
 			const msg = err instanceof Error ? err.message : String(err);
 			const authStatus = getAuthFailureStatus(err);
 			if (authStatus !== null) {
-				this.stopped = true;
+				this.authStopped = true;
 				this.options.onLog?.(
 					tr(
 						`实时通道鉴权失败 (${authStatus})，已停止自动重连，请检查同步密钥：${msg}`,
@@ -238,7 +244,7 @@ export class RealtimeSyncClient {
 		if (attemptSeq !== this.connectSeq) return;
 		this.clearConnectTimer();
 		this.connectingPromise = false;
-		if (this.stopped) return;
+		if (this.isStopped()) return;
 
 		const latestCfg = this.options.getConfig() ?? cfg;
 		let wsBase: string;
@@ -273,7 +279,7 @@ export class RealtimeSyncClient {
 		this.ws = socket;
 		this.connectTimer = window.setTimeout(() => {
 			this.connectTimer = null;
-			if (this.ws !== socket || this.stopped) return;
+			if (this.ws !== socket || this.isStopped()) return;
 			if (socket.readyState === WebSocket.CONNECTING) {
 				this.options.onLog?.(
 					tr(
@@ -287,7 +293,7 @@ export class RealtimeSyncClient {
 		}, CONNECT_TIMEOUT_MS);
 
 		socket.addEventListener("open", () => {
-			if (this.ws !== socket || this.stopped) {
+			if (this.ws !== socket || this.isStopped()) {
 				socket.close();
 				return;
 			}
@@ -297,7 +303,7 @@ export class RealtimeSyncClient {
 			this.backoffMs = INITIAL_RECONNECT_MS;
 			this.setState("connected", { reconnected });
 			this.heartbeatTimer = window.setInterval(() => {
-				if (this.ws === socket && !this.stopped) {
+				if (this.ws === socket && !this.isStopped()) {
 					this.sendPing(socket);
 				}
 			}, HEARTBEAT_INTERVAL_MS);
@@ -335,7 +341,7 @@ export class RealtimeSyncClient {
 					this.coalesceTimer = null;
 					const latest = this.pendingEvent;
 					this.pendingEvent = null;
-					if (latest && !this.stopped && latest.seq > this.options.getLastSeq()) {
+					if (latest && !this.isStopped() && latest.seq > this.options.getLastSeq()) {
 						this.options.onRemoteChange(latest);
 					}
 				}, EVENT_COALESCE_MS);
@@ -352,7 +358,7 @@ export class RealtimeSyncClient {
 			const wasClean = typeof ev.wasClean === "boolean" ? ev.wasClean : undefined;
 			const reason = typeof ev.reason === "string" && ev.reason ? ev.reason : undefined;
 			if (isAuthRejectedCloseCode(code)) {
-				this.stopped = true;
+				this.authStopped = true;
 				this.options.onLog?.(
 					tr(
 						`实时通道被服务端拒绝 (${code})，已停止自动重连。`,
@@ -362,7 +368,7 @@ export class RealtimeSyncClient {
 				);
 			}
 			this.setState("disconnected", { code, wasClean, reason });
-			if (!this.stopped) {
+			if (!this.isStopped()) {
 				this.scheduleReconnect();
 			}
 		});
@@ -373,20 +379,24 @@ export class RealtimeSyncClient {
 	}
 
 	private scheduleReconnect(): void {
-		if (this.stopped || this.reconnectTimer !== null) return;
+		if (this.isStopped() || this.reconnectTimer !== null) return;
 		const baseDelay = this.backoffMs;
 		this.backoffMs = Math.min(MAX_RECONNECT_MS, this.backoffMs * 2);
 		const jitteredDelay = Math.max(250, Math.round(baseDelay * (0.75 + Math.random() * 0.5)));
 		this.reconnectTimer = window.setTimeout(() => {
 			this.reconnectTimer = null;
-			if (!this.stopped) {
+			if (!this.isStopped()) {
 				this.connect();
 			}
 		}, jitteredDelay);
 	}
 
 	reconnectNow(force = false): void {
-		if (this.stopped) return;
+		if (this.manualStopped) return;
+		if (this.authStopped) {
+			if (!force) return;
+			this.authStopped = false;
+		}
 		this.backoffMs = INITIAL_RECONNECT_MS;
 		if (!force && this.ws && this.ws.readyState === WebSocket.OPEN) {
 			if (this.sendPing(this.ws)) {
@@ -424,7 +434,8 @@ export class RealtimeSyncClient {
 	}
 
 	disconnect(): void {
-		this.stopped = true;
+		this.manualStopped = true;
+		this.authStopped = false;
 		this.hasConnectedOnce = false;
 		this.connectSeq++;
 		this.connectingPromise = false;

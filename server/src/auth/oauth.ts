@@ -8,6 +8,7 @@ import {
 	getClientIp,
 	isConfiguredSecretValid,
 	normalizeSecret,
+	sha256Hex,
 	timingSafeEqualStrings,
 } from "./crypto.ts";
 import { checkRateLimit, consumeRateLimitSlot, recordAuthFailure } from "./rate-limit.ts";
@@ -32,6 +33,20 @@ interface ConsentPageInput {
 	nonce: string;
 	selectedScopes?: string[];
 	errorMessage?: string;
+}
+
+function readCookieValue(request: Request, name: string): string | null {
+	const header = request.headers.get("Cookie");
+	if (!header) return null;
+	for (const part of header.split(";")) {
+		const eq = part.indexOf("=");
+		if (eq <= 0) continue;
+		const key = part.slice(0, eq).trim();
+		if (key === name) {
+			return part.slice(eq + 1).trim();
+		}
+	}
+	return null;
 }
 
 function generateNonce(): string {
@@ -689,15 +704,34 @@ export async function handleOAuthAuthorize(
 				return new Response(null, { status: 302, headers: denied.headers });
 			}
 
-			// Verify that the browser presents a consent binding cookie BEFORE checking ADMIN_PASSWORD
-			// so unauthenticated callers cannot probe ADMIN_PASSWORD with arbitrary fake handles.
-			const cookieHeader = request.headers.get("Cookie") ?? "";
-			if (!cookieHeader.includes(CONSENT_COOKIE_PREFIX)) {
+			// Verify that the browser holds the exact consent binding cookie and live KV transaction
+			// for this handle BEFORE checking ADMIN_PASSWORD so forged cookies/handles cannot probe it.
+			const handleHash = await sha256Hex(handle);
+			const expectedCookieName = `${CONSENT_COOKIE_PREFIX}${handleHash.slice(0, 16)}`;
+			const boundCookie = readCookieValue(request, expectedCookieName);
+			if (!boundCookie || !(await timingSafeEqualStrings(boundCookie, handleHash))) {
 				const nonce = generateNonce();
-				return new Response(await renderErrorPage("Missing consent session cookie.", nonce), {
-					status: 400,
-					headers: buildHtmlHeaders(undefined, nonce, false, hsts),
-				});
+				return new Response(
+					await renderErrorPage("Missing or invalid consent session cookie.", nonce),
+					{
+						status: 400,
+						headers: buildHtmlHeaders(undefined, nonce, false, hsts),
+					},
+				);
+			}
+			const storedTransaction = await env.OAUTH_KV.get(`transaction:${handleHash}`);
+			if (!storedTransaction) {
+				const nonce = generateNonce();
+				return new Response(
+					await renderErrorPage(
+						"This authorization expired or was already used; start again.",
+						nonce,
+					),
+					{
+						status: 400,
+						headers: buildHtmlHeaders(undefined, nonce, false, hsts),
+					},
+				);
 			}
 
 			const clientIp = getClientIp(request);
