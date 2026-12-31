@@ -18,6 +18,7 @@ export interface LargeTransferPillHost {
 	getThresholdMB: () => number;
 	isUnloaded: () => boolean;
 	onOpenStatus: () => void;
+	getTargetDocument?: () => Document | null | undefined;
 }
 
 export class LargeTransferPillController {
@@ -164,15 +165,19 @@ export class LargeTransferPillController {
 	}
 
 	private ensureElement(): boolean {
+		const targetDoc = this.host.getTargetDocument?.() ?? activeDocument;
+		if (!targetDoc?.body) {
+			return false;
+		}
 		if (
 			this.pillEl &&
 			this.pillEl.isConnected &&
-			this.pillEl.ownerDocument === activeDocument
+			this.pillEl.ownerDocument === targetDoc
 		) {
 			return false;
 		}
 		this.pillEl?.remove();
-		const pill = activeDocument.body.createDiv({
+		const pill = targetDoc.body.createDiv({
 			cls: "cloud-sync-transfer-pill",
 		});
 		// Dedicated per-file live region prevents chunk updates from flooding screen readers.
@@ -223,6 +228,9 @@ export class LargeTransferPillController {
 			return;
 		}
 		const created = this.ensureElement();
+		if (!this.pillEl) {
+			return;
+		}
 		if (this.hideTimer !== null) {
 			window.clearTimeout(this.hideTimer);
 			this.hideTimer = null;

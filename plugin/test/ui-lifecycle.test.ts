@@ -479,6 +479,42 @@ describe("LargeTransferPillController", () => {
 		vi.advanceTimersByTime(LARGE_TRANSFER_HIDE_CLEANUP_MS);
 		expect(fakeDoc.body.children).toHaveLength(0);
 	});
+
+	it("mounts into getTargetDocument instead of activeDocument when provided (mobile main view vs drawer)", () => {
+		vi.useFakeTimers();
+		setLocale("en");
+		const drawerDoc = createFakeDoc();
+		const mainDoc = createFakeDoc();
+		vi.stubGlobal("activeDocument", drawerDoc);
+		vi.stubGlobal("window", {
+			setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms) as unknown as number,
+			clearTimeout: (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>),
+		});
+
+		const ctrl = new LargeTransferPillController({
+			getThresholdMB: () => 2,
+			isUnloaded: () => false,
+			getTargetDocument: () => mainDoc as unknown as Document,
+			onOpenStatus: () => {},
+		});
+
+		ctrl.handleEvent(
+			{
+				state: "start",
+				direction: "download",
+				path: "Slides/deck.pdf",
+				sizeBytes: 8 * 1024 * 1024,
+			},
+			false,
+		);
+		vi.advanceTimersByTime(LARGE_TRANSFER_SHOW_DELAY_MS);
+		expect(ctrl.isVisible()).toBe(true);
+		expect(mainDoc.body.children).toHaveLength(1);
+		expect(drawerDoc.body.children).toHaveLength(0);
+
+		ctrl.destroy();
+		expect(mainDoc.body.children).toHaveLength(0);
+	});
 });
 
 describe("StatusBarController", () => {

@@ -431,6 +431,10 @@ export default class ObsidianCloudSyncPlugin extends Plugin {
 		this.transferPill = new LargeTransferPillController({
 			getThresholdMB: () => this.settings.largeTransferNoticeMB ?? 0,
 			isUnloaded: () => this.pluginUnloaded,
+			getTargetDocument: () =>
+				Platform.isMobile
+					? (this.app.workspace.containerEl?.doc ?? activeDocument)
+					: activeDocument,
 			onOpenStatus: () => {
 				new SyncStatusModal(this.app, this).open();
 			},
