@@ -186,7 +186,10 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 	private unsubscribe: (() => void) | null = null;
 	private statusCardRefs: StatusCardRefs | null = null;
 	private lastStatusLogKey = "";
-	private updateSectionEl: HTMLElement | null = null;
+	private updateDescEl: HTMLElement | null = null;
+	private checkUpdateBtnEl: HTMLButtonElement | null = null;
+	private installUpdateBtnEl: HTMLButtonElement | null = null;
+	private updateExtraEl: HTMLElement | null = null;
 	private lastUpdateRenderKey: string | null = null;
 	private testBtnEl: HTMLButtonElement | null = null;
 	private syncBtnEl: HTMLButtonElement | null = null;
@@ -208,6 +211,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		this.cleanupTabState(true);
 		const { containerEl } = this;
 		containerEl.empty();
+		containerEl.addClass("cloud-sync-settings");
 
 		const statusCardEl = containerEl.createDiv({ cls: "cloud-sync-status-card" });
 		this.statusCardRefs = this.createStatusCard(statusCardEl);
@@ -245,8 +249,9 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			.setDesc(
 				tr("Cloudflare Worker 的 HTTPS 地址。", "HTTPS URL of your Cloudflare Worker."),
 			)
+			.setClass("cloud-sync-setting-wide")
 			.addText((text) => {
-				text.inputEl.type = "url";
+				text.inputEl.inputMode = "url";
 				applyRawTextInputAttributes(text.inputEl);
 				let dirty = false;
 				let timer: number | null = null;
@@ -298,6 +303,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 					`Matches SYNC_TOKEN on the server. Stored locally in data.json; do not sync ${configDir}/plugins/ with other tools.`,
 				),
 			)
+			.setClass("cloud-sync-setting-token")
 			.addText((text) => {
 				tokenInputEl = text.inputEl;
 				text.inputEl.type = "password";
@@ -360,6 +366,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 					"Identifies this device in sync history and conflict copies, e.g. Desktop or iPhone.",
 				),
 			)
+			.setClass("cloud-sync-setting-wide")
 			.addText((text) => {
 				applyRawTextInputAttributes(text.inputEl);
 				let dirty = false;
@@ -558,6 +565,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 					`One folder or file prefix per line (e.g. ${configDir}/, .trash/, Private/).`,
 				),
 			)
+			.setClass("cloud-sync-setting-textarea")
 			.addTextArea((area) => {
 				area.inputEl.rows = 4;
 				applyRawTextInputAttributes(area.inputEl);
@@ -588,9 +596,8 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl).setName(tr("操作与诊断", "Actions and diagnostics")).setHeading();
 
-		const actionsEl = containerEl.createDiv({ cls: "cloud-sync-settings-actions" });
-
-		new Setting(actionsEl)
+		new Setting(containerEl)
+			.setClass("cloud-sync-actions-setting")
 			.addButton((btn) => {
 				this.testBtnEl = btn.buttonEl;
 				btn
@@ -661,7 +668,26 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		this.updateActionButtons();
 
 		new Setting(containerEl).setName(tr("版本与更新", "Version and updates")).setHeading();
-		this.updateSectionEl = containerEl.createDiv({ cls: "cloud-sync-update-box" });
+		const updateSetting = new Setting(containerEl)
+			.setName(tr("插件更新", "Plugin updates"))
+			.setClass("cloud-sync-update-setting")
+			.addButton((btn) => {
+				this.checkUpdateBtnEl = btn.buttonEl;
+				btn.setButtonText(tr("检查更新", "Check for updates")).onClick(async () => {
+					await this.plugin.checkForUpdates(true);
+				});
+			})
+			.addButton((btn) => {
+				this.installUpdateBtnEl = btn.buttonEl;
+				btn.setCta().onClick(async () => {
+					await this.plugin.installLatestUpdate();
+				});
+				btn.buttonEl.addClass("cloud-sync-hidden");
+			});
+		this.updateDescEl = updateSetting.descEl;
+		this.updateExtraEl = containerEl.createDiv({
+			cls: "cloud-sync-update-extra cloud-sync-hidden",
+		});
 		this.lastUpdateRenderKey = null;
 		this.renderUpdateSection();
 
@@ -677,7 +703,10 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		this.cleanupTabState(true);
 		this.statusCardRefs = null;
 		this.lastStatusLogKey = "";
-		this.updateSectionEl = null;
+		this.updateDescEl = null;
+		this.checkUpdateBtnEl = null;
+		this.installUpdateBtnEl = null;
+		this.updateExtraEl = null;
 		this.lastUpdateRenderKey = null;
 		this.testBtnEl = null;
 		this.syncBtnEl = null;
@@ -759,6 +788,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName(cfg.name)
 			.setDesc(cfg.desc)
+			.setClass("cloud-sync-setting-numeric")
 			.addText((text) => {
 				text.inputEl.inputMode = cfg.allowDecimal ? "decimal" : "numeric";
 				applyRawTextInputAttributes(text.inputEl);
@@ -863,8 +893,14 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 	}
 
 	private renderUpdateSection(): void {
-		const container = this.updateSectionEl;
-		if (!container) return;
+		if (
+			!this.updateDescEl ||
+			!this.checkUpdateBtnEl ||
+			!this.installUpdateBtnEl ||
+			!this.updateExtraEl
+		) {
+			return;
+		}
 
 		const state = this.plugin.getUpdateState();
 		const syncing = this.plugin.isSyncing();
@@ -884,7 +920,7 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 			return;
 		}
 		this.lastUpdateRenderKey = renderKey;
-		container.empty();
+
 		const descParts: string[] = [
 			tr(`当前版本：v${state.currentVersion}`, `Current version: v${state.currentVersion}`),
 		];
@@ -913,63 +949,56 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 				),
 			);
 		}
+		this.updateDescEl.setText(descParts.join(" · "));
 
-		const setting = new Setting(container)
-			.setName(tr("插件更新", "Plugin updates"))
-			.setDesc(descParts.join(" · "))
-			.addButton((btn) => {
-				btn
-					.setButtonText(
-						state.checking
-							? tr("检查中...", "Checking...")
-							: tr("检查更新", "Check for updates"),
-					)
-					.setDisabled(state.checking || state.updating)
-					.onClick(async () => {
-						await this.plugin.checkForUpdates(true);
-					});
-			});
+		this.checkUpdateBtnEl.setText(
+			state.checking ? tr("检查中...", "Checking...") : tr("检查更新", "Check for updates"),
+		);
+		this.checkUpdateBtnEl.disabled = state.checking || state.updating;
 
-		if (state.release?.hasUpdate) {
+		const hasUpdate = Boolean(state.release?.hasUpdate);
+		this.installUpdateBtnEl.toggleClass("cloud-sync-hidden", !hasUpdate);
+		if (hasUpdate && state.release) {
 			const latestVer = state.release.latestVersion;
-			setting.addButton((btn) => {
-				btn
-					.setButtonText(
-						state.updating
-							? tr("更新中...", "Updating...")
-							: tr(`更新到 v${latestVer}`, `Update to v${latestVer}`),
-					)
-					.setCta()
-					.setDisabled(state.checking || state.updating || syncing)
-					.onClick(async () => {
-						await this.plugin.installLatestUpdate();
-					});
-			});
+			this.installUpdateBtnEl.setText(
+				state.updating
+					? tr("更新中...", "Updating...")
+					: tr(`更新到 v${latestVer}`, `Update to v${latestVer}`),
+			);
+			this.installUpdateBtnEl.disabled = state.checking || state.updating || syncing;
+		} else {
+			this.installUpdateBtnEl.disabled = true;
 		}
 
-		if (state.release?.hasUpdate && state.release.notes) {
+		this.updateExtraEl.empty();
+		let hasExtra = false;
+		if (hasUpdate && state.release?.notes) {
 			const preview =
 				state.release.notes.length > 360
 					? `${state.release.notes.slice(0, 359)}…`
 					: state.release.notes;
-			setting.descEl.createDiv({
+			this.updateExtraEl.createDiv({
 				cls: "cloud-sync-update-notes",
 				text: preview,
 			});
+			hasExtra = true;
 		}
-
 		if (state.error) {
-			setting.descEl.createDiv({
+			this.updateExtraEl.createDiv({
 				cls: "cloud-sync-error-box",
 				text: state.error,
 			});
+			hasExtra = true;
 		}
+		this.updateExtraEl.toggleClass("cloud-sync-hidden", !hasExtra);
 	}
 
 	private createStatusCard(card: HTMLElement): StatusCardRefs {
 		const header = card.createDiv({ cls: "cloud-sync-card-header" });
 		header.createEl("strong", { text: tr("同步状态", "Sync status") });
-		const badgeEl = header.createSpan({ cls: "cloud-sync-badge" });
+		const badgesEl = header.createDiv({ cls: "cloud-sync-card-badges" });
+		const rtPillEl = badgesEl.createSpan({ cls: "cloud-sync-rt-pill" });
+		const badgeEl = badgesEl.createSpan({ cls: "cloud-sync-badge" });
 
 		const progressWrapEl = card.createDiv({ cls: "cloud-sync-hidden" });
 		const progressTrackEl = progressWrapEl.createDiv({
@@ -987,7 +1016,6 @@ export class CloudSyncSettingTab extends PluginSettingTab {
 		const grid = card.createDiv({ cls: "cloud-sync-meta-grid" });
 		const trackedEl = grid.createDiv();
 		const cursorEl = grid.createDiv();
-		const rtPillEl = grid.createSpan({ cls: "cloud-sync-rt-pill" });
 		const lastSyncEl = grid.createDiv();
 
 		const statsLineEl = card.createDiv({ cls: "cloud-sync-stats-line cloud-sync-hidden" });

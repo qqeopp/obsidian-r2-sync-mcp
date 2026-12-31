@@ -59,9 +59,9 @@
 .cloud-sync-status-card {
 	background: var(--background-secondary);
 	border: 1px solid var(--background-modifier-border);
-	border-radius: 8px;
+	border-radius: var(--radius-m, 8px);
 	padding: 12px 14px;
-	margin-bottom: 16px;
+	margin-bottom: 14px;
 }
 
 .cloud-sync-card-header {
@@ -69,15 +69,31 @@
 	flex-wrap: wrap;
 	align-items: center;
 	justify-content: space-between;
-	gap: 8px;
+	gap: 6px 10px;
 	margin-bottom: 8px;
 }
 
-.cloud-sync-badge {
-	display: inline-block;
-	font-size: 12px;
+.cloud-sync-card-badges {
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+}
+
+.cloud-sync-badge,
+.cloud-sync-rt-pill {
+	display: inline-flex;
+	align-items: center;
+	width: fit-content;
 	padding: 2px 8px;
 	border-radius: 999px;
+	font-size: 12px;
+	font-weight: 500;
+	line-height: 1.35;
+	white-space: nowrap;
+}
+
+.cloud-sync-badge {
 	background: var(--background-modifier-hover);
 	color: var(--text-muted);
 }
@@ -88,15 +104,18 @@
 }
 
 .cloud-sync-badge.is-success {
+	background: rgba(var(--color-green-rgb, 34, 197, 94), 0.14);
 	color: var(--text-success, var(--color-green, #22c55e));
 }
 
 .cloud-sync-badge.is-partial_error,
 .cloud-sync-badge.is-error {
+	background: rgba(var(--color-red-rgb, 239, 68, 68), 0.14);
 	color: var(--text-error);
 }
 
 .cloud-sync-badge.is-paused {
+	background: rgba(var(--color-orange-rgb, 245, 158, 11), 0.14);
 	color: var(--text-warning, var(--color-orange, #f59e0b));
 }
 
@@ -132,15 +151,18 @@
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
-	gap: 6px 16px;
+	gap: 4px 16px;
 	font-size: 12px;
+	line-height: 1.5;
 	color: var(--text-muted);
 }
 
 .cloud-sync-stats-line {
 	font-size: 12px;
+	line-height: 1.45;
 	color: var(--text-normal);
 	margin-top: 6px;
+	overflow-wrap: break-word;
 }
 
 .cloud-sync-error-box {
@@ -165,7 +187,9 @@
 .cloud-sync-url-error {
 	margin-top: 4px;
 	font-size: 12px;
+	line-height: 1.4;
 	color: var(--text-error);
+	overflow-wrap: break-word;
 }
 
 .cloud-sync-url-error.is-hidden {
@@ -188,6 +212,9 @@
 }
 
 .cloud-sync-log-box {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
 	margin-top: 10px;
 	padding: 8px 10px;
 	border-radius: 6px;
@@ -195,6 +222,7 @@
 	border: 1px solid var(--background-modifier-border);
 	max-height: 240px;
 	overflow-y: auto;
+	overflow-x: hidden;
 	font-family: var(--font-monospace);
 	font-size: 11px;
 	line-height: 1.5;
@@ -203,6 +231,11 @@
 
 .cloud-sync-log-box.is-compact {
 	max-height: 130px;
+}
+
+.cloud-sync-log-row {
+	overflow-wrap: anywhere;
+	word-break: break-word;
 }
 
 .cloud-sync-log-row.is-error {
@@ -232,30 +265,115 @@
 	flex-wrap: wrap;
 }
 
-.cloud-sync-settings-actions .setting-item {
+.cloud-sync-settings .cloud-sync-setting-wide .setting-item-info,
+.cloud-sync-settings .cloud-sync-setting-token .setting-item-info,
+.cloud-sync-settings .cloud-sync-setting-textarea .setting-item-info,
+.cloud-sync-settings .cloud-sync-update-setting .setting-item-info {
+	flex: 1 1 220px;
+	min-width: 0;
+}
+
+.cloud-sync-settings .cloud-sync-setting-wide .setting-item-control,
+.cloud-sync-settings .cloud-sync-setting-token .setting-item-control,
+.cloud-sync-settings .cloud-sync-setting-textarea .setting-item-control {
+	flex: 0 1 260px;
+	min-width: 0;
+}
+
+.cloud-sync-settings .cloud-sync-setting-wide .setting-item-control input[type="text"] {
 	width: 100%;
-	border-top: none;
-	padding-top: 0;
+	min-width: 0;
 }
 
-.cloud-sync-settings-actions .setting-item-info {
-	display: none;
-}
-
-.cloud-sync-settings-actions .setting-item-control {
-	flex-wrap: wrap;
-	justify-content: flex-start;
+.cloud-sync-settings .cloud-sync-setting-token .setting-item-control {
+	display: flex;
+	flex-direction: row;
+	flex-wrap: nowrap;
+	align-items: center;
+	justify-content: flex-end;
 	gap: 8px;
 }
 
-.cloud-sync-rt-pill {
-	display: inline-flex;
+.cloud-sync-settings .cloud-sync-setting-token .setting-item-control input {
+	flex: 1 1 0%;
+	min-width: 0;
+	width: auto;
+}
+
+.cloud-sync-settings .cloud-sync-setting-token .setting-item-control button {
+	flex: 0 0 auto;
+	width: auto;
+	min-width: 52px;
+	white-space: nowrap;
+	margin: 0;
+}
+
+.cloud-sync-settings .cloud-sync-setting-numeric .setting-item-info {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.cloud-sync-settings .cloud-sync-setting-numeric .setting-item-control {
+	flex: 0 0 auto;
+}
+
+.cloud-sync-settings .cloud-sync-setting-numeric .setting-item-control input[type="text"] {
+	width: 100px;
+	max-width: 100%;
+}
+
+.cloud-sync-settings .cloud-sync-setting-textarea {
+	align-items: flex-start;
+}
+
+.cloud-sync-settings .cloud-sync-setting-textarea .setting-item-control textarea {
+	width: 100%;
+	min-width: 0;
+	min-height: 88px;
+	resize: vertical;
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller, 12px);
+	line-height: 1.45;
+}
+
+.cloud-sync-settings .cloud-sync-actions-setting .setting-item-info {
+	display: none;
+}
+
+.cloud-sync-settings .cloud-sync-actions-setting .setting-item-control {
+	width: 100%;
+	flex: 1 1 100%;
+	margin-top: 0;
+	display: flex;
+	flex-direction: row;
+	flex-wrap: wrap;
+	justify-content: flex-start;
 	align-items: center;
-	width: fit-content;
-	padding: 2px 8px;
-	border-radius: 999px;
-	font-size: 12px;
-	font-weight: 500;
+	gap: 8px;
+}
+
+.cloud-sync-settings .cloud-sync-actions-setting .setting-item-control button {
+	width: auto;
+	flex: 0 0 auto;
+	white-space: nowrap;
+	margin: 0;
+}
+
+.cloud-sync-settings .cloud-sync-update-setting .setting-item-control {
+	flex: 0 1 auto;
+	display: flex;
+	flex-direction: row;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	align-items: center;
+	gap: 8px;
+}
+
+.cloud-sync-settings .cloud-sync-update-setting .setting-item-control button {
+	width: auto;
+	flex: 0 0 auto;
+	white-space: nowrap;
+	margin: 0;
 }
 
 .cloud-sync-rt-pill.is-connected {
@@ -427,7 +545,9 @@
 
 .cloud-sync-quota-text {
 	font-size: 12px;
+	line-height: 1.45;
 	color: var(--text-muted);
+	overflow-wrap: break-word;
 }
 
 .cloud-sync-quota-track {
@@ -566,14 +686,96 @@
 	gap: 8px;
 }
 
+.is-mobile .cloud-sync-status-card {
+	padding: 12px;
+}
+
+.is-mobile .cloud-sync-meta-grid {
+	gap: 4px 12px;
+}
+
+.is-mobile .cloud-sync-settings .cloud-sync-setting-token .setting-item-control button {
+	min-height: var(--input-height, 36px);
+	padding: 0 12px;
+}
+
 .is-mobile .cloud-sync-rev-actions button,
 .is-mobile .cloud-sync-rev-mode-tabs button,
-.is-mobile .cloud-sync-settings-actions button {
-	min-height: 36px;
+.is-mobile .cloud-sync-settings-actions button,
+.is-mobile .cloud-sync-settings .cloud-sync-actions-setting .setting-item-control button,
+.is-mobile .cloud-sync-settings .cloud-sync-update-setting .setting-item-control button {
+	min-height: 38px;
 	padding: 6px 12px;
 }
 
-@media (max-width: 520px) {
+.is-phone .cloud-sync-settings .cloud-sync-setting-wide,
+.is-phone .cloud-sync-settings .cloud-sync-setting-token,
+.is-phone .cloud-sync-settings .cloud-sync-setting-numeric,
+.is-phone .cloud-sync-settings .cloud-sync-setting-textarea,
+.is-phone .cloud-sync-settings .cloud-sync-update-setting {
+	display: flex;
+	flex-direction: column;
+	align-items: stretch;
+}
+
+.is-phone .cloud-sync-settings .cloud-sync-setting-wide .setting-item-info,
+.is-phone .cloud-sync-settings .cloud-sync-setting-token .setting-item-info,
+.is-phone .cloud-sync-settings .cloud-sync-setting-numeric .setting-item-info,
+.is-phone .cloud-sync-settings .cloud-sync-setting-textarea .setting-item-info,
+.is-phone .cloud-sync-settings .cloud-sync-update-setting .setting-item-info {
+	flex: none;
+	width: 100%;
+	margin-right: 0;
+}
+
+.is-phone .cloud-sync-settings .cloud-sync-setting-wide .setting-item-control,
+.is-phone .cloud-sync-settings .cloud-sync-setting-token .setting-item-control,
+.is-phone .cloud-sync-settings .cloud-sync-setting-numeric .setting-item-control,
+.is-phone .cloud-sync-settings .cloud-sync-setting-textarea .setting-item-control,
+.is-phone .cloud-sync-settings .cloud-sync-update-setting .setting-item-control {
+	flex: none;
+	width: 100%;
+	margin-top: 8px;
+	justify-content: flex-start;
+}
+
+.is-phone .cloud-sync-settings .cloud-sync-setting-token .setting-item-control button {
+	min-width: 56px;
+}
+
+.is-phone .cloud-sync-settings .cloud-sync-setting-numeric .setting-item-control input[type="text"] {
+	width: 100%;
+}
+
+.is-phone .cloud-sync-settings .cloud-sync-setting-textarea .setting-item-control textarea {
+	min-height: 96px;
+}
+
+.is-phone .cloud-sync-settings .cloud-sync-actions-setting .setting-item-control {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 8px;
+	margin-top: 0;
+}
+
+.is-phone .cloud-sync-settings .cloud-sync-actions-setting .setting-item-control button {
+	width: 100%;
+	min-width: 0;
+}
+
+.is-phone .cloud-sync-settings .cloud-sync-actions-setting .setting-item-control button:last-child {
+	grid-column: 1 / -1;
+}
+
+.is-phone .cloud-sync-settings .cloud-sync-update-setting .setting-item-control {
+	justify-content: stretch;
+}
+
+.is-phone .cloud-sync-settings .cloud-sync-update-setting .setting-item-control button {
+	flex: 1 1 auto;
+}
+
+@media (max-width: 560px) {
 	.cloud-sync-rev-item {
 		flex-direction: column;
 		align-items: stretch;
@@ -584,19 +786,88 @@
 		justify-content: flex-end;
 		gap: 8px;
 	}
+
+	.cloud-sync-settings .cloud-sync-setting-wide,
+	.cloud-sync-settings .cloud-sync-setting-token,
+	.cloud-sync-settings .cloud-sync-setting-numeric,
+	.cloud-sync-settings .cloud-sync-setting-textarea,
+	.cloud-sync-settings .cloud-sync-update-setting {
+		display: flex;
+		flex-direction: column;
+		align-items: stretch;
+	}
+
+	.cloud-sync-settings .cloud-sync-setting-wide .setting-item-info,
+	.cloud-sync-settings .cloud-sync-setting-token .setting-item-info,
+	.cloud-sync-settings .cloud-sync-setting-numeric .setting-item-info,
+	.cloud-sync-settings .cloud-sync-setting-textarea .setting-item-info,
+	.cloud-sync-settings .cloud-sync-update-setting .setting-item-info {
+		flex: none;
+		width: 100%;
+		margin-right: 0;
+	}
+
+	.cloud-sync-settings .cloud-sync-setting-wide .setting-item-control,
+	.cloud-sync-settings .cloud-sync-setting-token .setting-item-control,
+	.cloud-sync-settings .cloud-sync-setting-numeric .setting-item-control,
+	.cloud-sync-settings .cloud-sync-setting-textarea .setting-item-control,
+	.cloud-sync-settings .cloud-sync-update-setting .setting-item-control {
+		flex: none;
+		width: 100%;
+		margin-top: 8px;
+		justify-content: flex-start;
+	}
+
+	.cloud-sync-settings .cloud-sync-setting-token .setting-item-control button {
+		min-width: 56px;
+	}
+
+	.cloud-sync-settings .cloud-sync-setting-numeric .setting-item-control input[type="text"] {
+		width: 100%;
+	}
+
+	.cloud-sync-settings .cloud-sync-setting-textarea .setting-item-control textarea {
+		min-height: 96px;
+	}
+
+	.cloud-sync-settings .cloud-sync-actions-setting .setting-item-control {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 8px;
+		margin-top: 0;
+	}
+
+	.cloud-sync-settings .cloud-sync-actions-setting .setting-item-control button {
+		width: 100%;
+		min-width: 0;
+	}
+
+	.cloud-sync-settings .cloud-sync-actions-setting .setting-item-control button:last-child {
+		grid-column: 1 / -1;
+	}
+
+	.cloud-sync-settings .cloud-sync-update-setting .setting-item-control {
+		justify-content: stretch;
+	}
+
+	.cloud-sync-settings .cloud-sync-update-setting .setting-item-control button {
+		flex: 1 1 auto;
+	}
 }
 
-.cloud-sync-update-box .setting-item {
-	border-top: none;
-}
-
-.cloud-sync-update-box .setting-item-control {
-	flex-wrap: wrap;
+.cloud-sync-update-extra {
+	display: flex;
+	flex-direction: column;
 	gap: 8px;
+	margin-top: 8px;
+}
+
+.cloud-sync-update-extra > :first-child {
+	margin-top: 0;
 }
 
 .cloud-sync-update-notes {
-	margin-top: 8px;
+	margin-top: 0;
 	padding: 8px 10px;
 	border-radius: 6px;
 	background: var(--background-primary-alt);
@@ -606,7 +877,7 @@
 	line-height: 1.45;
 	white-space: pre-wrap;
 	word-break: break-word;
-	max-height: 140px;
+	max-height: 160px;
 	overflow-y: auto;
 	user-select: text;
 }
