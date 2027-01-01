@@ -336,14 +336,30 @@
 	line-height: 1.45;
 }
 
-.cloud-sync-settings .cloud-sync-actions-setting .setting-item-info {
+.cloud-sync-settings .setting-item.cloud-sync-actions-setting,
+.cloud-sync-settings .setting-item-heading + .setting-item.cloud-sync-actions-setting,
+.vertical-tab-content.cloud-sync-settings .setting-item.cloud-sync-actions-setting,
+.vertical-tab-content.cloud-sync-settings .setting-item-heading + .setting-item.cloud-sync-actions-setting,
+.is-mobile .cloud-sync-settings .setting-item.cloud-sync-actions-setting,
+.is-mobile .cloud-sync-settings .setting-item-heading + .setting-item.cloud-sync-actions-setting,
+.is-mobile .vertical-tab-content.cloud-sync-settings .setting-item.cloud-sync-actions-setting,
+.is-mobile .vertical-tab-content.cloud-sync-settings .setting-item-heading + .setting-item.cloud-sync-actions-setting {
+	display: flex;
+	align-items: center;
+	border-top: none;
+	padding-top: var(--size-4-4, 16px);
+	padding-bottom: var(--size-4-4, 16px);
+}
+
+.cloud-sync-settings .setting-item.cloud-sync-actions-setting .setting-item-info {
 	display: none;
 }
 
-.cloud-sync-settings .cloud-sync-actions-setting .setting-item-control {
+.cloud-sync-settings .setting-item.cloud-sync-actions-setting .setting-item-control {
 	width: 100%;
 	flex: 1 1 100%;
-	margin-top: 0;
+	margin: 0;
+	padding: 0;
 	display: flex;
 	flex-direction: row;
 	flex-wrap: wrap;
@@ -352,7 +368,7 @@
 	gap: 8px;
 }
 
-.cloud-sync-settings .cloud-sync-actions-setting .setting-item-control button {
+.cloud-sync-settings .setting-item.cloud-sync-actions-setting .setting-item-control button {
 	width: auto;
 	flex: 0 0 auto;
 	white-space: nowrap;
@@ -702,7 +718,7 @@
 .is-mobile .cloud-sync-rev-actions button,
 .is-mobile .cloud-sync-rev-mode-tabs button,
 .is-mobile .cloud-sync-settings-actions button,
-.is-mobile .cloud-sync-settings .cloud-sync-actions-setting .setting-item-control button,
+.is-mobile .cloud-sync-settings .setting-item.cloud-sync-actions-setting .setting-item-control button,
 .is-mobile .cloud-sync-settings .cloud-sync-update-setting .setting-item-control button {
 	min-height: 38px;
 	padding: 6px 12px;
@@ -751,19 +767,20 @@
 	min-height: 96px;
 }
 
-.is-phone .cloud-sync-settings .cloud-sync-actions-setting .setting-item-control {
+.is-phone .cloud-sync-settings .setting-item.cloud-sync-actions-setting .setting-item-control {
 	display: grid;
 	grid-template-columns: repeat(2, minmax(0, 1fr));
 	gap: 8px;
-	margin-top: 0;
+	margin: 0;
+	padding: 0;
 }
 
-.is-phone .cloud-sync-settings .cloud-sync-actions-setting .setting-item-control button {
+.is-phone .cloud-sync-settings .setting-item.cloud-sync-actions-setting .setting-item-control button {
 	width: 100%;
 	min-width: 0;
 }
 
-.is-phone .cloud-sync-settings .cloud-sync-actions-setting .setting-item-control button:last-child {
+.is-phone .cloud-sync-settings .setting-item.cloud-sync-actions-setting .setting-item-control button:last-child {
 	grid-column: 1 / -1;
 }
 
@@ -830,19 +847,20 @@
 		min-height: 96px;
 	}
 
-	.cloud-sync-settings .cloud-sync-actions-setting .setting-item-control {
+	.cloud-sync-settings .setting-item.cloud-sync-actions-setting .setting-item-control {
 		display: grid;
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 		gap: 8px;
-		margin-top: 0;
+		margin: 0;
+		padding: 0;
 	}
 
-	.cloud-sync-settings .cloud-sync-actions-setting .setting-item-control button {
+	.cloud-sync-settings .setting-item.cloud-sync-actions-setting .setting-item-control button {
 		width: 100%;
 		min-width: 0;
 	}
 
-	.cloud-sync-settings .cloud-sync-actions-setting .setting-item-control button:last-child {
+	.cloud-sync-settings .setting-item.cloud-sync-actions-setting .setting-item-control button:last-child {
 		grid-column: 1 / -1;
 	}
 
